@@ -33,6 +33,12 @@ pub struct ExecDataMeta {
     pub fd: String,
     #[serde(default)]
     pub eof: bool,
+    /// For fd "in": total bytes of stdin the process has consumed.
+    #[serde(default)]
+    pub bytes: i64,
+    /// For fd "in": why the process accepts no more input.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -77,24 +83,24 @@ pub struct FsEntry {
     pub dir: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct FsResponse {
     pub ok: bool,
     #[serde(default)]
     pub error: String,
     #[serde(default)]
     pub size: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<FsEntry>,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct PortEntry {
     pub port: u16,
     pub proto: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct PortsAnnounce {
     pub ports: Vec<PortEntry>,
 }
@@ -111,10 +117,23 @@ pub struct GuestMetrics {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Reseed {
     pub vmgenid: String,
+    /// Host randomness, hex encoded.
+    #[serde(default)]
+    pub entropy: String,
+    #[serde(default)]
+    pub host_unix_nanos: i64,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct ReseedAck {
     pub machine_id: String,
     pub ssh_fingerprint: String,
+    /// Set when any part of the reseed failed; the host then refuses the guest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct TimeSync {
+    pub host_unix_nanos: i64,
 }

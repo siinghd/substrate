@@ -1,277 +1,368 @@
-// Package cell implements the hosted control-plane unit (plan §5.4–5.6):
-// one Postgres cluster, a node registry with enrollment, a bin-packing
-// scheduler, and an API that places sandboxes onto nodes and routes to them.
-// The data plane stays direct (gateway/node); the cell owns control only.
+// Package cell implements the hosted control plane (plan §5.4–5.6): nodes join
+// it, it decides on which of them a sandbox runs, and it passes tenant requests
+// on to them.
+//
+//	registry.go    nodes and where each sandbox is, in Postgres
+//	enroll.go      enrolment tokens and node credentials
+//	schedule.go    capacity: choosing a node and reserving room on it
+//	server.go      errors, authentication, idempotency
+//	create.go      creating a sandbox exactly once
+//	templates.go   templates, which belong to the cell
+//	proxy.go       requests about existing sandboxes
+//	preview.go     preview URLs
+//	nodeplane.go   what nodes call: enrol, renew, heartbeat
+//	report.go      usage and events that nodes report
+//	lifecycle.go   dead nodes, and the sandboxes that were on them
+//	admin.go       the operator's view of the fleet
 package cell
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/substrate-sh/substrate/internal/store"
 )
 
-const nodeSchema = `
-CREATE TABLE IF NOT EXISTS nodes (
-  id TEXT PRIMARY KEY, org_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
-  region TEXT NOT NULL DEFAULT 'local', tier TEXT NOT NULL DEFAULT 'hv',
-  byo INTEGER NOT NULL DEFAULT 0,
-  api_addr TEXT NOT NULL DEFAULT '',
-  mem_total_mib INTEGER NOT NULL DEFAULT 0, mem_alloc_mib INTEGER NOT NULL DEFAULT 0,
-  live_sandboxes INTEGER NOT NULL DEFAULT 0,
-  snapshot_cache TEXT NOT NULL DEFAULT '[]',
-  draining INTEGER NOT NULL DEFAULT 0,
-  enrolled_at BIGINT NOT NULL, last_heartbeat_ms BIGINT NOT NULL DEFAULT 0);
+// States of a placement beyond those a node reports for its sandboxes
+// (creating, running, paused, archived, error).
+const (
+	// StateReserved: a node was chosen and the memory is set aside, but the node
+	// has not confirmed the sandbox. The id is provisional.
+	StateReserved = "reserved"
+	// StateLost: the node died, or was removed, with the sandbox on it.
+	StateLost       = "lost"
+	StateDestroying = string(store.StateDestroying)
+	StateDestroyed  = string(store.StateDestroyed)
+)
 
-CREATE TABLE IF NOT EXISTS placements (
-  sandbox_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, placed_at BIGINT NOT NULL,
-  -- The owning tenant. Routing by sandbox id ALONE let any authenticated key
-  -- reach any other tenant's sandbox: the cell forwards with its own
-  -- privileged node credential, so the node cannot tell the callers apart.
-  org_id TEXT NOT NULL DEFAULT '');
-CREATE INDEX IF NOT EXISTS idx_placements_org ON placements(org_id);
-`
+// The states a tenant's quota counts, and those that hold memory on the node.
+// The latter must match CreateSandboxWithinLimits, by which the node admits.
+const (
+	liveStates   = `('reserved','creating','running','paused','archived','error')`
+	memoryStates = `('reserved','creating','running','destroying')`
+)
 
-// placementMigrations bring pre-existing databases up to the current shape.
-// Postgres supports IF NOT EXISTS here, so these are idempotent.
-var placementMigrations = []string{
-	`ALTER TABLE placements ADD COLUMN IF NOT EXISTS org_id TEXT NOT NULL DEFAULT ''`,
-}
+// Node states. A node that is merely silent stays active; see Node.Silent.
+const (
+	NodeActive  = "active"
+	NodeLost    = "lost"
+	NodeRemoved = "removed"
+)
 
-type Registry struct {
-	db *sql.DB
-}
+const (
+	// staleAfter takes a node out of scheduling: it missed two heartbeats.
+	staleAfter = 45 * time.Second
+	// downAfter makes requests for its sandboxes fail at once.
+	downAfter = 60 * time.Second
+)
 
-func NewRegistry(db *sql.DB) (*Registry, error) {
-	if _, err := db.Exec(pgRewrite(nodeSchema)); err != nil {
-		return nil, err
-	}
-	for _, q := range placementMigrations {
-		if _, err := db.Exec(q); err != nil {
-			return nil, fmt.Errorf("registry migrate %q: %w", q, err)
-		}
-	}
-	return &Registry{db: db}, nil
-}
+// Registry holds the nodes and placements. Its tables are created by the store's
+// migrations.
+type Registry struct{ db *sql.DB }
 
-// pgRewrite converts ?-placeholders to $n for Postgres.
-func pgRewrite(q string) string {
-	n := 0
-	var b strings.Builder
-	for i := 0; i < len(q); i++ {
-		if q[i] == '?' {
-			n++
-			b.WriteByte('$')
-			b.WriteString(fmt.Sprint(n))
-		} else {
-			b.WriteByte(q[i])
-		}
-	}
-	return b.String()
-}
+func NewRegistry(db *sql.DB) *Registry { return &Registry{db: db} }
 
 type Node struct {
-	ID            string    `json:"id"`
-	OrgID         string    `json:"org_id,omitempty"`
-	Name          string    `json:"name"`
-	Region        string    `json:"region"`
-	Tier          string    `json:"tier"`
-	BYO           bool      `json:"byo"`
-	APIAddr       string    `json:"-"`
-	MemTotalMiB   int       `json:"mem_total_mib"`
-	MemAllocMiB   int       `json:"mem_alloc_mib"`
-	LiveSandboxes int       `json:"live_sandboxes"`
-	SnapshotCache []string  `json:"snapshot_cache"`
-	Draining      bool      `json:"draining"`
-	EnrolledAt    time.Time `json:"enrolled_at"`
-	LastHeartbeat time.Time `json:"last_heartbeat"`
+	ID      string `json:"id"`
+	OrgID   string `json:"org_id,omitempty"`
+	Name    string `json:"name"`
+	Region  string `json:"region"`
+	Tier    string `json:"tier"`
+	BYO     bool   `json:"byo"`
+	Status  string `json:"status"`
+	Version string `json:"version"`
+	APIAddr string `json:"-"`
+	// Epoch is that of the node's credentials.
+	Epoch           int64     `json:"-"`
+	MemTotalMiB     int       `json:"mem_total_mib"`
+	MemAllocMiB     int       `json:"mem_alloc_mib"`
+	MemAvailableMiB int       `json:"mem_available_mib"`
+	LiveSandboxes   int       `json:"live_sandboxes"`
+	SnapshotCache   []string  `json:"snapshot_cache"`
+	Images          []string  `json:"images"`
+	Draining        bool      `json:"draining"`
+	EnrolledAt      time.Time `json:"enrolled_at"`
+	LastHeartbeat   time.Time `json:"last_heartbeat"`
 }
 
-const nodeCols = `id, org_id, name, region, tier, byo, api_addr, mem_total_mib, mem_alloc_mib, live_sandboxes, snapshot_cache, draining, enrolled_at, last_heartbeat_ms`
+// Silent reports whether the node has not been heard of for d.
+func (n *Node) Silent(now time.Time, d time.Duration) bool { return now.Sub(n.LastHeartbeat) > d }
 
-func scanNode(row interface{ Scan(...any) error }) (*Node, error) {
+const nodeCols = nodeColsHead + `snapshot_cache, images` + nodeColsTail
+
+// nodeColsBrief leaves both lists empty. They can be long, and a node writes
+// them itself.
+const nodeColsBrief = nodeColsHead + `'[]', '[]'` + nodeColsTail
+
+const (
+	nodeColsHead = `id, org_id, name, region, tier, byo, status, version, api_addr, credential_epoch,
+ mem_total_mib, mem_alloc_mib, mem_available_mib, live_sandboxes, `
+	nodeColsTail = `, draining, enrolled_at, last_heartbeat_ms`
+)
+
+type scanner interface{ Scan(...any) error }
+
+func scanNode(row scanner, more ...any) (*Node, error) {
 	var n Node
 	var byo, draining int
-	var cache string
-	var enrolled, hb int64
-	if err := row.Scan(&n.ID, &n.OrgID, &n.Name, &n.Region, &n.Tier, &byo, &n.APIAddr,
-		&n.MemTotalMiB, &n.MemAllocMiB, &n.LiveSandboxes, &cache, &draining, &enrolled, &hb); err != nil {
-		return nil, err
+	var cache, images string
+	var enrolled, heartbeat int64
+	err := row.Scan(append([]any{&n.ID, &n.OrgID, &n.Name, &n.Region, &n.Tier, &byo, &n.Status, &n.Version, &n.APIAddr, &n.Epoch,
+		&n.MemTotalMiB, &n.MemAllocMiB, &n.MemAvailableMiB, &n.LiveSandboxes, &cache, &images, &draining, &enrolled, &heartbeat}, more...)...)
+	if err != nil {
+		return nil, notFound(err)
 	}
-	n.BYO = byo == 1
-	n.Draining = draining == 1
-	_ = json.Unmarshal([]byte(cache), &n.SnapshotCache)
-	n.EnrolledAt = time.UnixMilli(enrolled)
-	n.LastHeartbeat = time.UnixMilli(hb)
+	if err := errors.Join(json.Unmarshal([]byte(cache), &n.SnapshotCache), json.Unmarshal([]byte(images), &n.Images)); err != nil {
+		return nil, fmt.Errorf("node %s: %w", n.ID, err)
+	}
+	n.BYO, n.Draining = byo == 1, draining == 1
+	n.EnrolledAt, n.LastHeartbeat = time.UnixMilli(enrolled), time.UnixMilli(heartbeat)
 	return &n, nil
 }
 
-func (r *Registry) Register(ctx context.Context, n *Node) error {
-	q := pgRewrite(`INSERT INTO nodes (` + nodeCols + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(id) DO UPDATE SET name=excluded.name, region=excluded.region, api_addr=excluded.api_addr,
-  mem_total_mib=excluded.mem_total_mib, mem_alloc_mib=excluded.mem_alloc_mib, live_sandboxes=excluded.live_sandboxes,
-  snapshot_cache=excluded.snapshot_cache, last_heartbeat_ms=excluded.last_heartbeat_ms`)
-	cache, _ := json.Marshal(n.SnapshotCache)
-	draining := 0
-	if n.Draining {
-		draining = 1
+func notFound(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ErrNotFound
 	}
-	_, err := r.db.ExecContext(ctx, q,
-		n.ID, n.OrgID, n.Name, n.Region, n.Tier, boolInt(n.BYO), n.APIAddr,
-		n.MemTotalMiB, n.MemAllocMiB, n.LiveSandboxes, string(cache), draining,
-		n.EnrolledAt.UnixMilli(), n.LastHeartbeat.UnixMilli())
 	return err
 }
 
-func (r *Registry) Get(ctx context.Context, id string) (*Node, error) {
-	return scanNode(r.db.QueryRowContext(ctx, pgRewrite(`SELECT `+nodeCols+` FROM nodes WHERE id = ?`), id))
+// Node returns store.ErrNotFound for an unknown id.
+func (r *Registry) Node(ctx context.Context, id string) (*Node, error) {
+	return scanNode(r.db.QueryRowContext(ctx, `SELECT `+nodeCols+` FROM nodes WHERE id = $1`, id))
 }
 
-// Heartbeat updates ONLY the fields a heartbeat owns, in one statement.
-// The old read-modify-write via Get+Register replayed stale name/region/
-// mem_total values over concurrent enrollment changes (lost update).
-// Returns false when the node is unknown (caller answers 404 → re-enroll).
-func (r *Registry) Heartbeat(ctx context.Context, nodeID, apiAddr string, memAllocMiB, liveSandboxes int, snapshotCache []string, at time.Time) (bool, error) {
-	cache, _ := json.Marshal(snapshotCache)
-	q := pgRewrite(`UPDATE nodes SET
-  api_addr = CASE WHEN ? = '' THEN api_addr ELSE ? END,
-  mem_alloc_mib = ?, live_sandboxes = ?, snapshot_cache = ?, last_heartbeat_ms = ?
-WHERE id = ?`)
-	res, err := r.db.ExecContext(ctx, q,
-		apiAddr, apiAddr, memAllocMiB, liveSandboxes, string(cache), at.UnixMilli(), nodeID)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	return n == 1, nil
+// Nodes lists every node that has not been removed.
+func (r *Registry) Nodes(ctx context.Context) ([]*Node, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+nodeCols+` FROM nodes WHERE status <> 'removed' ORDER BY id`)
+	return collect(rows, err, func(row scanner) (*Node, error) { return scanNode(row) })
 }
 
-func (r *Registry) List(ctx context.Context, region string) ([]*Node, error) {
-	q := `SELECT ` + nodeCols + ` FROM nodes`
-	var args []any
-	if region != "" {
-		q += ` WHERE region = ?`
-		args = append(args, region)
+// nodesBrief is Nodes without the templates and images on each.
+func (r *Registry) nodesBrief(ctx context.Context) ([]*Node, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+nodeColsBrief+` FROM nodes WHERE status <> 'removed' ORDER BY id`)
+	return collect(rows, err, func(row scanner) (*Node, error) { return scanNode(row) })
+}
+
+func (r *Registry) SetDraining(ctx context.Context, id string, draining bool) error {
+	return r.updateOne(ctx, `UPDATE nodes SET draining = $2 WHERE id = $1 AND status <> 'removed'`, id, boolInt(draining))
+}
+
+func (r *Registry) updateOne(ctx context.Context, q string, args ...any) error {
+	res, err := r.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return err
 	}
-	rows, err := r.db.QueryContext(ctx, pgRewrite(q), args...)
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	return store.ErrNotFound
+}
+
+// Placement says where a sandbox is and whose it is.
+type Placement struct {
+	SandboxID      string
+	NodeID         string
+	OrgID          string
+	ProjectID      string
+	ExternalUserID string
+	MemMiB         int
+	State          string
+	PlacedAt       time.Time
+
+	// How the sandbox came to be. IdemKey names the create request, ReqHash is
+	// what it asked for, and Spec is how its sandbox can be recognised on the node.
+	IdemKey string
+	ReqHash string
+	Spec    string
+}
+
+const placementCols = `sandbox_id, node_id, org_id, project_id, external_user_id, mem_mib, state, placed_at, idem_key, req_hash, spec`
+
+func scanPlacement(row scanner) (*Placement, error) {
+	var p Placement
+	var placed int64
+	err := row.Scan(&p.SandboxID, &p.NodeID, &p.OrgID, &p.ProjectID, &p.ExternalUserID, &p.MemMiB, &p.State, &placed,
+		&p.IdemKey, &p.ReqHash, &p.Spec)
+	p.PlacedAt = time.UnixMilli(placed)
+	return &p, notFound(err)
+}
+
+// Placement returns store.ErrNotFound if the sandbox is not known.
+func (r *Registry) Placement(ctx context.Context, sandboxID string) (*Placement, error) {
+	return scanPlacement(r.db.QueryRowContext(ctx, `SELECT `+placementCols+` FROM placements WHERE sandbox_id = $1`, sandboxID))
+}
+
+func (r *Registry) placementByKey(ctx context.Context, idemKey string) (*Placement, error) {
+	return scanPlacement(r.db.QueryRowContext(ctx, `SELECT `+placementCols+` FROM placements WHERE idem_key = $1`, idemKey))
+}
+
+// nodePlacements lists what the cell believes to be on a node, or to have been.
+func (r *Registry) nodePlacements(ctx context.Context, nodeID string) ([]*Placement, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+placementCols+` FROM placements WHERE node_id = $1 AND state <> 'destroyed'`, nodeID)
+	return collect(rows, err, scanPlacement)
+}
+
+// unclaimed lists, by node, the sandboxes of an old cell that have no project.
+func (r *Registry) unclaimed(ctx context.Context) (map[string][]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT node_id, sandbox_id FROM placements
+WHERE project_id = '' AND state NOT IN ('destroyed', 'lost') ORDER BY sandbox_id LIMIT 1000`)
+	out := map[string][]string{}
+	_, err = collect(rows, err, func(row scanner) (struct{}, error) {
+		var node, sandbox string
+		err := row.Scan(&node, &sandbox)
+		out[node] = append(out[node], sandbox)
+		return struct{}{}, err
+	})
+	return out, err
+}
+
+// SetPlacementState leaves a placement alone that is destroyed or lost: both are
+// final.
+func (r *Registry) SetPlacementState(ctx context.Context, sandboxID, state string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE placements SET state = $2, updated_at = $3
+WHERE sandbox_id = $1 AND state NOT IN ('destroyed', 'lost')`, sandboxID, state, time.Now().UnixMilli())
+	return err
+}
+
+// confirmDestroyed ends a placement whose sandbox is no longer on its node,
+// including one that had been declared lost.
+func (r *Registry) confirmDestroyed(ctx context.Context, sandboxID string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE placements SET state = 'destroyed', updated_at = $2 WHERE sandbox_id = $1`,
+		sandboxID, time.Now().UnixMilli())
+	return err
+}
+
+// dropReservation gives the memory back. It cannot touch a confirmed sandbox.
+func (r *Registry) dropReservation(ctx context.Context, reservationID string) error {
+	_, err := r.db.ExecContext(ctx, `DELETE FROM placements WHERE sandbox_id = $1 AND state IN ('reserved', 'lost')`, reservationID)
+	return err
+}
+
+// forgetKey lets an idempotency key be used for a new sandbox.
+func (r *Registry) forgetKey(ctx context.Context, idemKey string) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE placements SET idem_key = '' WHERE idem_key = $1`, idemKey)
+	return err
+}
+
+// confirm replaces a reservation by the sandbox that came of it. The row of an
+// already known sandbox must agree on node and tenant.
+func (r *Registry) confirm(ctx context.Context, reservationID string, p Placement) error {
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM placements WHERE sandbox_id = $1`, reservationID); err != nil {
+			return err
+		}
+		now := time.Now().UnixMilli()
+		res, err := tx.ExecContext(ctx, `INSERT INTO placements (`+placementCols+`, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+ON CONFLICT (sandbox_id) DO UPDATE SET idem_key = excluded.idem_key, req_hash = excluded.req_hash
+WHERE placements.node_id = excluded.node_id AND placements.org_id = excluded.org_id AND placements.project_id = excluded.project_id`,
+			p.SandboxID, p.NodeID, p.OrgID, p.ProjectID, p.ExternalUserID, p.MemMiB, p.State, p.PlacedAt.UnixMilli(),
+			p.IdemKey, p.ReqHash, p.Spec, now)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 1 {
+			return err
+		}
+		return fmt.Errorf("sandbox %s is already placed for somebody else", p.SandboxID)
+	})
+}
+
+// RecordExec remembers which sandbox an exec belongs to: requests about it name
+// only the exec.
+func (r *Registry) RecordExec(ctx context.Context, execID, sandboxID string) error {
+	_, err := r.db.ExecContext(ctx, `INSERT INTO exec_placements (exec_id, sandbox_id, created_at) VALUES ($1, $2, $3)
+ON CONFLICT (exec_id) DO NOTHING`, execID, sandboxID, time.Now().UnixMilli())
+	return err
+}
+
+func (r *Registry) ExecSandbox(ctx context.Context, execID string) (sandboxID string, err error) {
+	err = r.db.QueryRowContext(ctx, `SELECT sandbox_id FROM exec_placements WHERE exec_id = $1`, execID).Scan(&sandboxID)
+	return sandboxID, notFound(err)
+}
+
+// Prune forgets sandboxes that ended before cutoff, their execs, and enrolment
+// tokens that expired before it.
+func (r *Registry) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
+	var total int64
+	for _, q := range []string{
+		`DELETE FROM exec_placements WHERE created_at < $1 AND NOT EXISTS (
+			SELECT 1 FROM placements p WHERE p.sandbox_id = exec_placements.sandbox_id AND p.state NOT IN ('destroyed', 'lost'))`,
+		// A lost sandbox stays listed until its node has destroyed it or is removed.
+		`DELETE FROM placements WHERE updated_at < $1 AND (state = 'destroyed' OR state = 'lost' AND NOT EXISTS (
+			SELECT 1 FROM nodes n WHERE n.id = placements.node_id AND n.status <> 'removed'))`,
+		`DELETE FROM enroll_tokens WHERE expires_at < $1`,
+	} {
+		n, err := r.prune(ctx, q, cutoff)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	// Kept for as long as a node may still add to the hour.
+	if keep := time.Now().Add(-maxRecordAge - time.Hour); keep.Before(cutoff) {
+		cutoff = keep
+	}
+	n, err := r.prune(ctx, `DELETE FROM report_hours WHERE hour < $1`, cutoff)
+	return total + n, err
+}
+
+func (r *Registry) prune(ctx context.Context, q string, cutoff time.Time) (int64, error) {
+	res, err := r.db.ExecContext(ctx, q, cutoff.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (r *Registry) inTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func collect[T any](rows *sql.Rows, err error, scan func(scanner) (T, error)) ([]T, error) {
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*Node
+	var out []T
 	for rows.Next() {
-		n, err := scanNode(rows)
+		v, err := scan(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, n)
+		out = append(out, v)
 	}
 	return out, rows.Err()
 }
 
-func (r *Registry) SetDraining(ctx context.Context, id string, drain bool) error {
-	d := 0
-	if drain {
-		d = 1
-	}
-	_, err := r.db.ExecContext(ctx, pgRewrite(`UPDATE nodes SET draining = ? WHERE id = ?`), d, id)
-	return err
-}
-
-func (r *Registry) Delete(ctx context.Context, id string) error {
-	_, err := r.db.ExecContext(ctx, pgRewrite(`DELETE FROM nodes WHERE id = ?`), id)
-	return err
-}
-
-// Place runs the scheduler (plan §5.2): filter (capacity, tier, region,
-// draining) then score = w1·snapshot-cache-hit + w2·pack-tightness. O(nodes).
-func (r *Registry) Place(ctx context.Context, req PlacementRequest) (*Node, error) {
-	nodes, err := r.List(ctx, req.Region)
+func jsonList(v []string) string {
+	b, err := json.Marshal(slices.Concat([]string{}, v)) // [] rather than null
 	if err != nil {
-		return nil, err
+		panic(err) // strings always encode
 	}
-	now := time.Now()
-	var best *Node
-	bestScore := -1e9
-	for _, n := range nodes {
-		if n.Draining || n.Tier != req.Tier && req.Tier != "" {
-			continue
-		}
-		if n.OrgID != "" && req.OrgID != "" && n.OrgID != req.OrgID {
-			continue // BYO nodes only ever run their owner's org (§5.3)
-		}
-		if now.Sub(n.LastHeartbeat) > 45*time.Second {
-			continue // stale heartbeat: not schedulable
-		}
-		free := n.MemTotalMiB - n.MemAllocMiB
-		if free < req.MemMiB {
-			continue
-		}
-		score := 0.0
-		for _, t := range n.SnapshotCache {
-			if t == req.TemplateID {
-				score += 100 // snapshot-cache hit dominates (biggest cold-start lever)
-				break
-			}
-		}
-		packTightness := float64(n.MemAllocMiB) / float64(max(1, n.MemTotalMiB))
-		score += packTightness * 20
-		if score > bestScore {
-			bestScore = score
-			best = n
-		}
-	}
-	if best == nil {
-		return nil, fmt.Errorf("no schedulable node for region=%q tier=%q mem=%dMiB", req.Region, req.Tier, req.MemMiB)
-	}
-	return best, nil
+	return string(b)
 }
 
-type PlacementRequest struct {
-	Region     string
-	Tier       string
-	OrgID      string
-	TemplateID string
-	MemMiB     int
-}
-
-func (r *Registry) AssignPlacement(ctx context.Context, sandboxID, nodeID, orgID string) error {
-	_, err := r.db.ExecContext(ctx, pgRewrite(`INSERT INTO placements (sandbox_id, node_id, placed_at, org_id) VALUES (?, ?, ?, ?)
-ON CONFLICT(sandbox_id) DO UPDATE SET node_id=excluded.node_id, org_id=excluded.org_id`),
-		sandboxID, nodeID, time.Now().UnixMilli(), orgID)
-	return err
-}
-
-// Placement returns the node AND the owning org. Callers must check the org
-// before forwarding: the cell speaks to nodes with a privileged credential, so
-// it is the only place tenancy can be enforced on the proxy path.
-func (r *Registry) PlacementOwner(ctx context.Context, sandboxID string) (nodeID, orgID string, ok bool) {
-	err := r.db.QueryRowContext(ctx, pgRewrite(`SELECT node_id, org_id FROM placements WHERE sandbox_id = ?`), sandboxID).Scan(&nodeID, &orgID)
+func jsonString(v string) string {
+	b, err := json.Marshal(v)
 	if err != nil {
-		return "", "", false
+		panic(err) // strings always encode
 	}
-	return nodeID, orgID, true
-}
-
-func (r *Registry) Placement(ctx context.Context, sandboxID string) (string, bool) {
-	var nodeID string
-	err := r.db.QueryRowContext(ctx, pgRewrite(`SELECT node_id FROM placements WHERE sandbox_id = ?`), sandboxID).Scan(&nodeID)
-	if err != nil {
-		return "", false
-	}
-	return nodeID, true
-}
-
-func (r *Registry) DropPlacement(ctx context.Context, sandboxID string) error {
-	_, err := r.db.ExecContext(ctx, pgRewrite(`DELETE FROM placements WHERE sandbox_id = ?`), sandboxID)
-	return err
+	return string(b)
 }
 
 func boolInt(b bool) int {
@@ -280,13 +371,3 @@ func boolInt(b bool) int {
 	}
 	return 0
 }
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-var _ = strings.TrimSpace
-var _ = store.ErrNotFound

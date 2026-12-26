@@ -1,0 +1,14 @@
+# The MCP server. Build from the repository root:
+#   docker build -f deploy/docker/Dockerfile.mcp .
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+WORKDIR /app
+COPY mcp/package.json mcp/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && npm cache clean --force
+COPY mcp/src ./src
+COPY LICENSE /LICENSE
+# Loopback inside a container is unreachable from outside. Every request must
+# carry a bearer token; put TLS in front before exposing the port.
+ENV NODE_ENV=production MCP_HOST=0.0.0.0 MCP_PORT=8420
+USER node
+EXPOSE 8420
+CMD ["node", "src/cli.mjs", "serve"]

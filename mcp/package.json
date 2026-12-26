@@ -1,17 +1,31 @@
 {
-  "name": "mcp",
+  "name": "@substrate-sh/mcp",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+  "description": "MCP server for Substrate sandboxes: run commands, edit files and open preview ports from any MCP client",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/substrate-sh/substrate.git",
+    "directory": "mcp"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
+  "keywords": ["mcp", "model-context-protocol", "sandbox", "agents", "code-execution"],
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "bin": { "substrate-mcp": "src/cli.mjs" },
+  "files": ["src", "README.md", "LICENSE"],
+  "engines": { "node": ">=20" },
+  "publishConfig": { "access": "public", "provenance": true },
+  "scripts": {
+    "test": "node test/test.mjs",
+    "test:live": "node test/live.mjs",
+    "test:package": "node test/package.mjs"
+  },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "zod": "^4.4.3"
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
   }
 }

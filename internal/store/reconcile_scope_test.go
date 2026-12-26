@@ -21,7 +21,10 @@ func hasID(rows []ReconcileRow, id string) bool {
 // down when desired says so, and being destroyed at its absolute TTL (which
 // must not be evadable by pausing first).
 func TestReconcileScopeSkipsIdlePausedButKeepsTheExceptions(t *testing.T) {
-	s := testStore(t)
+	eachDialect(t, testReconcileScopeSkipsIdlePausedButKeepsTheExceptions)
+}
+
+func testReconcileScopeSkipsIdlePausedButKeepsTheExceptions(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now()
 
@@ -70,8 +73,9 @@ func TestReconcileScopeSkipsIdlePausedButKeepsTheExceptions(t *testing.T) {
 
 // TestTTLDeadlineTracksUpdates: the materialised deadline has to follow the
 // row, or a TTL set (or cleared) after creation would never take effect.
-func TestTTLDeadlineTracksUpdates(t *testing.T) {
-	s := testStore(t)
+func TestTTLDeadlineTracksUpdates(t *testing.T) { eachDialect(t, testTTLDeadlineTracksUpdates) }
+
+func testTTLDeadlineTracksUpdates(t *testing.T, s Store) {
 	ctx := context.Background()
 	created := time.Now().Add(-2 * time.Hour)
 
@@ -123,12 +127,14 @@ func TestTTLDeadlineBackfilled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reproduce a row written before ttl_deadline_ms existed.
+	// Reproduce a row written before ttl_deadline_ms existed. Such a database
+	// also has no migration record; with one, the backfill has already run and
+	// rightly does not run again on every start.
 	raw, ok := s.(*sqlStore)
 	if !ok {
 		t.Fatalf("OpenSQLite returned %T, not *sqlStore — this test can no longer reach the raw handle", s)
 	}
-	if _, err := raw.db.ExecContext(ctx, `UPDATE sandboxes SET ttl_deadline_ms = 0`); err != nil {
+	if _, err := raw.db.ExecContext(ctx, `UPDATE sandboxes SET ttl_deadline_ms = 0; DROP TABLE schema_migrations`); err != nil {
 		t.Fatal(err)
 	}
 	// Confirm the precondition: without the backfill the row is invisible.
@@ -159,7 +165,10 @@ func TestTTLDeadlineBackfilled(t *testing.T) {
 // `state NOT IN ('destroyed','destroying')` to a positive IN list for the
 // index path. The two must agree, or a quota silently stops counting a state.
 func TestQuotaCountStateListIsExhaustive(t *testing.T) {
-	s := testStore(t)
+	eachDialect(t, testQuotaCountStateListIsExhaustive)
+}
+
+func testQuotaCountStateListIsExhaustive(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now()
 	all := []SandboxState{StateCreating, StateRunning, StatePaused, StateArchived,

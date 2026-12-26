@@ -13,7 +13,10 @@ import (
 // built from that template boots. The write must be refused, and the victim's
 // row must be untouched.
 func TestPutTemplateCannotCrossProjects(t *testing.T) {
-	s := testStore(t)
+	eachDialect(t, testPutTemplateCannotCrossProjects)
+}
+
+func testPutTemplateCannotCrossProjects(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now()
 
@@ -51,7 +54,10 @@ func TestPutTemplateCannotCrossProjects(t *testing.T) {
 // TestPutTemplateSameProjectStillUpserts: the tenancy guard must not break the
 // legitimate update path.
 func TestPutTemplateSameProjectStillUpserts(t *testing.T) {
-	s := testStore(t)
+	eachDialect(t, testPutTemplateSameProjectStillUpserts)
+}
+
+func testPutTemplateSameProjectStillUpserts(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now()
 
@@ -78,7 +84,10 @@ func TestPutTemplateSameProjectStillUpserts(t *testing.T) {
 // re-registering a name leaves duplicates; the lookup must not return an
 // arbitrary one.
 func TestGetTemplateByNameIsDeterministic(t *testing.T) {
-	s := testStore(t)
+	eachDialect(t, testGetTemplateByNameIsDeterministic)
+}
+
+func testGetTemplateByNameIsDeterministic(t *testing.T, s Store) {
 	ctx := context.Background()
 	base := time.Now()
 	for i, path := range []string{"/srv/old.ext4", "/srv/new.ext4"} {

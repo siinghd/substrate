@@ -1,305 +1,334 @@
 use crate::messages::*;
 use crate::protocol::*;
-use std::io::{Read, Write};
-use std::os::unix::io::{IntoRawFd};
-use std::os::unix::process::CommandExt;
+use crate::{pty, spawn_thread, stdin};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-pub type SignalMsg = ExecSignal;
+const CODE_BAD_REQUEST: i32 = 125;
+const CODE_SPAWN_FAILED: i32 = 126;
 
-fn exit_msg(exec_id: &str, code: i32, killed: bool) -> ExecExit {
-    ExecExit { exec_id: exec_id.into(), code, killed }
-}
-
-fn eof_meta(fd: &'static str) -> ExecDataMeta {
-    ExecDataMeta { exec_id: String::new(), fd: fd.into(), eof: true }
-}
-
-pub struct ExecManager {
-    procs: Mutex<std::collections::HashMap<String, i32>>,
-}
-
-fn sig_num(name: &str) -> i32 {
-    match name.to_uppercase().as_str() {
-        "HUP" => 1,
-        "INT" => 2,
-        "QUIT" => 3,
-        "KILL" => 9,
-        "USR1" => 10,
-        "USR2" => 12,
-        "PIPE" => 13,
-        "TERM" => 15,
-        "CONT" => 18,
-        "STOP" => 19,
-        other => other.parse().unwrap_or(15),
+/// Maps a name (with or without SIG) or a number to a signal, TERM if it knows
+/// neither. The Go agent's signalNum must agree; both are tested against
+/// internal/proto/testdata/signals.json.
+pub fn sig_num(name: &str) -> i32 {
+    let upper = name.to_uppercase();
+    match upper.strip_prefix("SIG").unwrap_or(&upper) {
+        "HUP" => libc::SIGHUP,
+        "INT" => libc::SIGINT,
+        "QUIT" => libc::SIGQUIT,
+        "KILL" => libc::SIGKILL,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
+        "PIPE" => libc::SIGPIPE,
+        "TERM" => libc::SIGTERM,
+        "CONT" => libc::SIGCONT,
+        "STOP" => libc::SIGSTOP,
+        other => match other.parse::<i32>() {
+            Ok(n) if (1..=64).contains(&n) => n,
+            _ => libc::SIGTERM,
+        },
     }
+}
+
+/// A started exec: the leader of its own session and process group.
+pub struct Proc {
+    pid: i32,
+    exited: Mutex<bool>,
+}
+
+impl Proc {
+    /// Reaches the whole process group. Does nothing once the leader has been
+    /// reaped: its pid may belong to someone else by then.
+    pub fn signal(&self, sig: i32) {
+        let exited = self.exited.lock().unwrap();
+        if !*exited {
+            unsafe { libc::kill(-self.pid, sig) };
+        }
+    }
+}
+
+/// The running execs of one connection. They die with it, and exec ids are only
+/// unique within it.
+#[derive(Default)]
+pub struct ExecManager {
+    procs: Mutex<HashMap<String, Arc<Proc>>>,
 }
 
 impl ExecManager {
-    pub fn new() -> Self {
-        ExecManager { procs: Mutex::new(std::collections::HashMap::new()) }
-    }
-
-    pub fn kill(&self, exec_id: &str, signal: &str) {
-        let pgid = self.procs.lock().unwrap().get(exec_id).copied();
-        if let Some(pgid) = pgid {
-            unsafe {
-                libc::kill(-pgid, sig_num(signal));
-            }
+    /// The host's fallback for an exec whose own stream it has lost.
+    pub fn signal(&self, sig: &ExecSignal) {
+        let p = self.procs.lock().unwrap().get(&sig.exec_id).cloned();
+        if let Some(p) = p {
+            p.signal(sig_num(&sig.signal));
         }
     }
 }
 
-struct FdReader(i32);
-impl Read for FdReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = unsafe { libc::read(self.0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
-    }
-}
-unsafe impl Send for FdReader {}
-
-struct FdWriter(i32);
-impl Write for FdWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = unsafe { libc::write(self.0, buf.as_ptr() as *const libc::c_void, buf.len()) };
-        if n < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-unsafe impl Send for FdWriter {}
-
-fn pump_to_stream(mut r: Box<dyn Read + Send>, stream: Stream, tag: u8, outstanding: Arc<AtomicUsize>, eof_fd: &'static str) {
-    outstanding.fetch_add(1, Ordering::SeqCst);
-    thread::spawn(move || {
-        let mut buf = [0u8; 16384];
-        loop {
-            match r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut frame = Vec::with_capacity(n + 1);
-                    frame.push(tag);
-                    frame.extend_from_slice(&buf[..n]);
-                    if stream.send_binary(OP_EXEC_DATA, frame).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = stream.send(OP_EXEC_DATA, serde_json::to_vec(&eof_meta(eof_fd)).unwrap_or_default());
-        outstanding.fetch_sub(1, Ordering::SeqCst);
-    });
+/// The agent's side of an exec's file descriptors.
+struct Stdio3 {
+    stdin: File,
+    /// The pty master, for a tty exec.
+    pty: Option<File>,
+    outputs: Vec<(u8, File)>,
 }
 
-enum Sink {
-    Pipe(Mutex<FdWriter>),
-    Pty(Mutex<FdWriter>),
+fn send_exit(stream: &Stream, exit: &ExecExit) {
+    let _ = stream.send_fin(OP_EXEC_EXIT, to_json(exit));
 }
 
-impl Sink {
-    fn write_all(&self, b: &[u8]) -> std::io::Result<()> {
-        match self {
-            Sink::Pipe(m) => m.lock().unwrap().write_all(b),
-            Sink::Pty(m) => m.lock().unwrap().write_all(b),
-        }
-    }
-    /// Close the child's stdin so readers blocking on EOF wake up.
-    fn close_stdin(&self) {
-        match self {
-            // we own the fd via into_raw_fd(); closing it sends EOF to the child
-            Sink::Pipe(m) => {
-                let w = m.lock().unwrap();
-                unsafe {
-                    libc::close(w.0);
-                }
-            }
-            // closing the pty master would kill the session; leave open
-            Sink::Pty(_) => {}
-        }
-    }
+fn to_json<T: serde::Serialize>(v: &T) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap_or_default()
 }
 
 pub fn handle(mgr: &ExecManager, stream: Stream, first: Frame) {
-    let req: ExecRequest = match serde_json::from_slice::<ExecRequest>(&first.payload) {
+    let req = match serde_json::from_slice::<ExecRequest>(&first.payload) {
         Ok(r) if !r.argv.is_empty() => r,
-        _ => {
-            let _ = stream.send_fin(OP_EXEC_EXIT, serde_json::to_vec(&exit_msg("", 125, false)).unwrap());
-            return;
-        }
+        _ => return send_exit(&stream, &ExecExit { exec_id: String::new(), code: CODE_BAD_REQUEST, killed: false }),
     };
     let exec_id = req.exec_id.clone();
-    let tty = req.tty;
-    let argv = req.argv.clone();
+    let spawn_failed = |e: std::io::Error| {
+        let mut msg = vec![TAG_STDERR];
+        msg.extend_from_slice(format!("spawn failed: {}\n", crate::err_text(&e)).as_bytes());
+        let _ = stream.send_binary(OP_EXEC_DATA, msg);
+        send_exit(&stream, &ExecExit { exec_id: exec_id.clone(), code: CODE_SPAWN_FAILED, killed: false });
+    };
+    let (mut child, io) = match spawn(&req) {
+        Ok(v) => v,
+        Err(e) => return spawn_failed(e),
+    };
+    let proc = Arc::new(Proc { pid: child.id() as i32, exited: Mutex::new(false) });
+    mgr.procs.lock().unwrap().insert(exec_id.clone(), proc.clone());
 
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
+    let out = Output::new(&exec_id, stream.clone(), io.outputs.len());
+    let queue = Arc::new(stdin::Queue::default());
+    let started = start_threads(&stream, &proc, &out, &queue, io);
+    if started.is_err() {
+        // Out of threads: without them the process would run unobserved.
+        proc.signal(libc::SIGKILL);
+    }
+
+    let status = child.wait();
+    *proc.exited.lock().unwrap() = true;
+    mgr.procs.lock().unwrap().remove(&exec_id);
+    queue.abandon();
+    if let Err(e) = started {
+        out.stream.lock().unwrap().take();
+        return spawn_failed(e);
+    }
+
+    out.drain();
+    let (code, killed) = match status {
+        Ok(s) => match (s.code(), s.signal()) {
+            (Some(code), _) => (code, false),
+            (None, Some(sig)) => (128 + sig, true),
+            (None, None) => (-1, false),
+        },
+        Err(_) => (-1, false),
+    };
+    // Taking the stream first makes the exit the last frame: a background
+    // process that still writes is drained but no longer forwarded.
+    out.stream.lock().unwrap().take();
+    send_exit(&stream, &ExecExit { exec_id, code, killed });
+    // Ends the control thread, which holds the other handle.
+    stream.close();
+}
+
+fn start_threads(
+    stream: &Stream,
+    proc: &Arc<Proc>,
+    out: &Arc<Output>,
+    queue: &Arc<stdin::Queue>,
+    io: Stdio3,
+) -> std::io::Result<()> {
+    // One pump per descriptor: draining them in turn deadlocks when the process
+    // fills the pipe that is not being read.
+    for (tag, file) in io.outputs {
+        let out = out.clone();
+        spawn_thread(move || out.pump(file, tag))?;
+    }
+    let tty = io.pty.is_some();
+    {
+        let (queue, out) = (queue.clone(), out.clone());
+        let file = io.stdin;
+        spawn_thread(move || queue.pump(file, tty, |m| out.report(m)))?;
+    }
+    let (stream, proc, out, queue) = (stream.clone(), proc.clone(), out.clone(), queue.clone());
+    spawn_thread(move || control(&stream, &proc, &queue, io.pty, &out))
+}
+
+/// Handles what the host sends for a running exec. It never blocks on the
+/// process, and it goes on after stdin was closed. It ends when the stream does;
+/// a process still running then has nobody left to report to and is killed.
+fn control(stream: &Stream, proc: &Proc, queue: &stdin::Queue, pty: Option<File>, out: &Arc<Output>) {
+    while let Some(f) = stream.recv_control() {
+        match f.op {
+            OP_EXEC_DATA if f.has(FLAG_BINARY) && f.payload.len() > 1 => {
+                if !queue.push(f.payload[1..].to_vec()) {
+                    queue.abandon();
+                    // From another thread: sending can block, this loop cannot.
+                    let out = out.clone();
+                    let _ = spawn_thread(move || {
+                        out.report(stdin_meta(0, "input exceeds the stdin window"));
+                    });
+                }
+            }
+            OP_EXEC_SIGNAL => {
+                if let Ok(sig) = serde_json::from_slice::<ExecSignal>(&f.payload) {
+                    proc.signal(sig_num(&sig.signal));
+                }
+            }
+            OP_EXEC_RESIZE => {
+                if let (Ok(sz), Some(pty)) = (serde_json::from_slice::<ExecResize>(&f.payload), &pty) {
+                    let _ = pty::resize(pty, sz.rows, sz.cols);
+                }
+            }
+            _ => {}
+        }
+        // A FIN on any frame ends stdin, whatever its op.
+        if f.flags & FLAG_FIN != 0 {
+            queue.close_input();
+        }
+    }
+    proc.signal(libc::SIGKILL);
+}
+
+pub fn stdin_meta(bytes: i64, error: &str) -> ExecDataMeta {
+    ExecDataMeta { exec_id: String::new(), fd: "in".into(), eof: false, bytes, error: error.into() }
+}
+
+fn spawn(req: &ExecRequest) -> std::io::Result<(Child, Stdio3)> {
+    let mut cmd = Command::new(&req.argv[0]);
+    cmd.args(&req.argv[1..]);
     if !req.cwd.is_empty() {
         cmd.current_dir(&req.cwd);
     }
     cmd.env_clear();
     cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     cmd.env("HOME", "/root");
-    cmd.env("TERM", if tty { "xterm-256color" } else { "dumb" });
-    for (k, v) in &req.env {
-        cmd.env(k, v);
+    cmd.env("TERM", if req.tty { "xterm-256color" } else { "dumb" });
+    cmd.envs(&req.env);
+    let tty = req.tty;
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 || (tty && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0) {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
-    cmd.stdin(Stdio::piped());
-
-    let mut master_fd: i32 = -1;
-    if tty {
-        let mut m: i32 = -1;
-        let mut s: i32 = -1;
-        unsafe {
-            libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), std::ptr::null());
-        }
-        master_fd = m;
-        let (rows, cols) = (req.rows, req.cols);
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::setsid();
-                libc::dup2(s, 0);
-                libc::dup2(s, 1);
-                libc::dup2(s, 2);
-                if s > 2 {
-                    libc::close(s);
-                }
-                libc::ioctl(0, libc::TIOCSCTTY, 0);
-                if rows > 0 && cols > 0 {
-                    let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
-                    libc::ioctl(0, libc::TIOCSWINSZ, &ws);
-                }
-                Ok(())
-            });
-        }
-    } else {
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
-
-    let mut child: Child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let mut frame = vec![2u8];
-            frame.extend_from_slice(format!("guestd: spawn failed: {}\n", e).as_bytes());
-            let _ = stream.send_binary(OP_EXEC_DATA, frame);
-            let _ = stream.send_fin(OP_EXEC_EXIT, serde_json::to_vec(&exit_msg(&exec_id, 126, false)).unwrap());
-            return;
-        }
-    };
-
-    let pid = child.id() as i32;
-    mgr.procs.lock().unwrap().insert(exec_id.clone(), pid);
-
-    let outstanding = Arc::new(AtomicUsize::new(0));
-
-    let sink: Sink = if tty {
-        drop(child.stdin.take());
-        Sink::Pty(Mutex::new(FdWriter(master_fd)))
-    } else {
-        let raw = child.stdin.take().unwrap().into_raw_fd();
-        Sink::Pipe(Mutex::new(FdWriter(raw)))
-    };
 
     if tty {
-        pump_to_stream(Box::new(FdReader(master_fd)), stream.clone(), 1, outstanding.clone(), "out");
-    } else {
-        let stdout_fd = child.stdout.take().unwrap().into_raw_fd();
-        let stderr_fd = child.stderr.take().unwrap().into_raw_fd();
-        pump_to_stream(Box::new(FdReader(stdout_fd)), stream.clone(), 1, outstanding.clone(), "out");
-        pump_to_stream(Box::new(FdReader(stderr_fd)), stream.clone(), 2, outstanding.clone(), "err");
+        let (master, slave) = pty::open(req.rows, req.cols)?;
+        let (stdin, output) = (master.try_clone()?, master.try_clone()?);
+        cmd.stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave);
+        let child = cmd.spawn()?;
+        // Returning drops cmd, and with it our copies of the slave. While we
+        // hold one, the master never reports EOF.
+        return Ok((child, Stdio3 { stdin, pty: Some(master), outputs: vec![(TAG_STDOUT, output)] }));
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let (Some(i), Some(o), Some(e)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+        return Err(std::io::Error::other("missing pipe"));
+    };
+    let stdin = File::from(OwnedFd::from(i));
+    if let Err(e) = pty::set_nonblocking(&stdin) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let outputs = vec![(TAG_STDOUT, OwnedFd::from(o).into()), (TAG_STDERR, OwnedFd::from(e).into())];
+    Ok((child, Stdio3 { stdin, pty: None, outputs }))
+}
+
+/// After the process exits its output is drained until EOF. A background process
+/// it left behind can hold the pipes open for as long as it lives, so from
+/// DRAIN_GRACE on, output that has gone quiet counts as complete, and
+/// DRAIN_LIMIT ends the wait for a background process that never goes quiet.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const DRAIN_QUIET: Duration = Duration::from_millis(100);
+const DRAIN_LIMIT: Duration = Duration::from_secs(30);
+
+struct DrainState {
+    open: usize,
+    /// Pumps that are sending, not waiting for the process.
+    busy: usize,
+    last: Instant,
+}
+
+/// Forwards a process's output to the host.
+struct Output {
+    exec_id: String,
+    /// None once the exit was sent: nothing may follow it.
+    stream: Mutex<Option<Stream>>,
+    state: Mutex<DrainState>,
+    cv: Condvar,
+}
+
+impl Output {
+    fn new(exec_id: &str, stream: Stream, open: usize) -> Arc<Output> {
+        Arc::new(Output {
+            exec_id: exec_id.into(),
+            stream: Mutex::new(Some(stream)),
+            state: Mutex::new(DrainState { open, busy: 0, last: Instant::now() }),
+            cv: Condvar::new(),
+        })
     }
 
-    let (exit_tx, exit_rx) = std::sync::mpsc::channel::<(i32, bool)>();
-    thread::spawn(move || {
-        let mut status: i32 = 0;
-        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
-        let code = if r == pid {
-            if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else if libc::WIFSIGNALED(status) {
-                128 + libc::WTERMSIG(status)
-            } else {
-                -1
-            }
-        } else {
-            -1
-        };
-        let killed = r == pid && libc::WIFSIGNALED(status);
-        let _ = exit_tx.send((code, killed));
-    });
-
-    let mut final_code: Option<(i32, bool)> = None;
-    let mut host_gone = false;
-    while final_code.is_none() {
-        match stream.recv_timeout(Duration::from_millis(50)) {
-            Some(f) if f.op == OP_EXEC_DATA && f.has(FLAG_BINARY) => {
-                if f.payload.len() > 1 {
-                    let _ = sink.write_all(&f.payload[1..]);
+    /// Runs until EOF even when the exit has been sent: a background process
+    /// that still logs to the pipe must not be killed by SIGPIPE.
+    fn pump(&self, mut file: File, tag: u8) {
+        let mut buf = vec![0u8; 1 + (16 << 10)];
+        buf[0] = tag;
+        loop {
+            let n = match file.read(&mut buf[1..]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    pty::wait_ready(&file, libc::POLLIN, -1);
+                    continue;
                 }
-                if f.has(FLAG_FIN) {
-                    sink.close_stdin();
-                }
+                Err(_) => break, // EIO: the last process on the terminal is gone
+            };
+            self.state.lock().unwrap().busy += 1;
+            if let Some(st) = self.stream.lock().unwrap().as_ref() {
+                let _ = st.send_binary(OP_EXEC_DATA, buf[..1 + n].to_vec());
             }
-            Some(f) if f.op == OP_EXEC_SIGNAL => {
-                if let Ok(sig) = serde_json::from_slice::<ExecSignal>(&f.payload) {
-                    mgr.kill(&exec_id, &sig.signal);
-                }
-            }
-            Some(f) if f.op == OP_EXEC_RESIZE && tty => {
-                if let Ok(rs) = serde_json::from_slice::<ExecResize>(&f.payload) {
-                    let ws = libc::winsize { ws_row: rs.rows, ws_col: rs.cols, ws_xpixel: 0, ws_ypixel: 0 };
-                    unsafe { libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws); }
-                }
-            }
-            Some(_) => {}
-            None => {
-                if stream.is_closed() {
-                    host_gone = true;
-                    break;
-                }
-            }
+            let mut st = self.state.lock().unwrap();
+            st.busy -= 1;
+            st.last = Instant::now();
         }
-        if let Ok(pair) = exit_rx.try_recv() {
-            final_code = Some(pair);
+        let fd = if tag == TAG_STDERR { "err" } else { "out" };
+        self.report(ExecDataMeta { exec_id: String::new(), fd: fd.into(), eof: true, bytes: 0, error: String::new() });
+        self.state.lock().unwrap().open -= 1;
+        self.cv.notify_all();
+    }
+
+    fn report(&self, mut m: ExecDataMeta) {
+        m.exec_id = self.exec_id.clone();
+        if let Some(st) = self.stream.lock().unwrap().as_ref() {
+            let _ = st.send(OP_EXEC_DATA, to_json(&m));
         }
     }
 
-    if final_code.is_none() {
-        mgr.kill(&exec_id, "KILL");
-        final_code = exit_rx.recv_timeout(Duration::from_secs(2)).ok();
+    fn drain(&self) {
+        let start = Instant::now();
+        let mut st = self.state.lock().unwrap();
+        while st.open > 0 && start.elapsed() < DRAIN_LIMIT {
+            let quiet = st.busy == 0 && st.last.elapsed() >= DRAIN_QUIET;
+            let wait = match DRAIN_GRACE.checked_sub(start.elapsed()) {
+                Some(left) if !left.is_zero() => left,
+                _ if quiet => return,
+                _ => DRAIN_QUIET / 4,
+            };
+            st = self.cv.wait_timeout(st, wait).unwrap().0;
+        }
     }
-
-    mgr.procs.lock().unwrap().remove(&exec_id);
-
-    if host_gone {
-        return;
-    }
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while outstanding.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
-
-    let (code, killed) = final_code.unwrap_or((-1, false));
-    let _ = stream.send_fin(OP_EXEC_EXIT, serde_json::to_vec(&exit_msg(&exec_id, code, killed)).unwrap());
 }

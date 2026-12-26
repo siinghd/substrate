@@ -71,7 +71,11 @@ research reported responsibly will not be pursued.
 
 We may suspend an organisation immediately and without notice where use appears
 to violate this policy or threatens the Service or third parties. Suspension
-stops new sandboxes and terminates running ones.
+stops new sandboxes and stops running ones. Files in them may be deleted.
+
+*Engineering note: files are deleted
+after `limits.suspend_grace_hours` (default 72). See [`OPERATING.md`](OPERATING.md#the-lever-suspension). If you
+promise a notice or an appeal period, it has to fit into that.*
 
 Suspension is reversible. Usage records and audit history are preserved so a
 suspension can be reviewed and, where wrong, undone.
@@ -82,20 +86,24 @@ first.
 
 ## 5. Data, retention and deletion
 
-- Sandbox filesystems are **ephemeral**. On the `kernel` tier a sandbox's
-  filesystem does not survive its lifetime. Do not treat a sandbox as storage.
+- Sandbox filesystems are **ephemeral**. They are deleted with the sandbox, live on
+  one machine, and are not backed up. Do not treat a sandbox as storage.
 - Usage records are retained for billing and dispute resolution.
 - On account closure, [RETENTION PERIOD — decide this] then deletion.
 
-*Engineering note: `limits.retention_days` is declared in configuration and
-**nothing enforces it**. Do not publish a retention promise this software does
-not yet keep.*
+*Engineering note: the software deletes on a schedule set by three keys:
+`limits.retention_days` (lifecycle events), `limits.usage_retention_days` (what
+invoices are computed from) and `limits.raw_usage_retention_days`. Backups keep
+older data for as long as `backup.keep` allows. Make the period you publish
+match those values. The audit log is kept for ever. Deleting one account on request
+is a separate, manual step, and there is no command for it.*
 
 ## 6. Availability
 
 State your actual availability commitment here, or state explicitly that there
-is none. Do not imply an SLA you have not built for: this is currently a
-single-node deployment with no failover.
+is none. Do not imply an SLA you have not built for: a sandbox lives on one node,
+does not move, and is lost with it. On the `kernel` tier whatever runs in it also
+ends whenever you upgrade.
 
 ## 7. Reporting abuse
 

@@ -7,7 +7,7 @@ import "testing"
 func TestInsecureDevGetsEphemeralSecret(t *testing.T) {
 	t.Setenv("SUBSTRATE_INSECURE_DEV", "1")
 	t.Setenv("SUBSTRATE_JWT_SECRET", "")
-	cfg, err := Load("-")
+	cfg, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,7 +19,7 @@ func TestInsecureDevGetsEphemeralSecret(t *testing.T) {
 	}
 
 	// Each boot gets a DIFFERENT ephemeral secret.
-	cfg2, err := Load("-")
+	cfg2, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func TestInsecureDevGetsEphemeralSecret(t *testing.T) {
 
 	// Production mode still fails closed on a missing secret.
 	t.Setenv("SUBSTRATE_INSECURE_DEV", "")
-	if _, err := Load("-"); err == nil {
+	if _, err := Load(""); err == nil {
 		t.Fatal("production booted without SUBSTRATE_JWT_SECRET")
 	}
 }

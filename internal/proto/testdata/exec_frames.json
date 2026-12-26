@@ -1,0 +1,66 @@
+[
+ {
+  "name": "stdin bytes: tag 0, then data",
+  "stream": 3,
+  "flags": 4,
+  "op": 4,
+  "payload": "006c730a",
+  "wire": "03000000040404000000000000006c730a"
+ },
+ {
+  "name": "stdout bytes: tag 1, then data",
+  "stream": 3,
+  "flags": 4,
+  "op": 4,
+  "payload": "0168690a",
+  "wire": "030000000404040000000000000168690a"
+ },
+ {
+  "name": "stderr bytes: tag 2, then data",
+  "stream": 3,
+  "flags": 4,
+  "op": 4,
+  "payload": "026f6f7073",
+  "wire": "03000000040405000000000000026f6f7073"
+ },
+ {
+  "name": "stdout reached EOF",
+  "stream": 3,
+  "flags": 0,
+  "op": 4,
+  "payload": "7b22657865635f6964223a226531222c226664223a226f7574222c22656f66223a747275657d",
+  "wire": "030000000004260000000000007b22657865635f6964223a226531222c226664223a226f7574222c22656f66223a747275657d"
+ },
+ {
+  "name": "stdin progress: 4096 bytes consumed",
+  "stream": 3,
+  "flags": 0,
+  "op": 4,
+  "payload": "7b22657865635f6964223a226531222c226664223a22696e222c226279746573223a343039367d",
+  "wire": "030000000004270000000000007b22657865635f6964223a226531222c226664223a22696e222c226279746573223a343039367d"
+ },
+ {
+  "name": "stdin closed: FIN, no payload",
+  "stream": 3,
+  "flags": 2,
+  "op": 0,
+  "payload": "",
+  "wire": "03000000020000000000000000"
+ },
+ {
+  "name": "signal after stdin was closed",
+  "stream": 3,
+  "flags": 0,
+  "op": 6,
+  "payload": "7b22657865635f6964223a226531222c227369676e616c223a224b494c4c227d",
+  "wire": "030000000006200000000000007b22657865635f6964223a226531222c227369676e616c223a224b494c4c227d"
+ },
+ {
+  "name": "exit, last frame of the agent",
+  "stream": 3,
+  "flags": 2,
+  "op": 5,
+  "payload": "7b22657865635f6964223a226531222c22636f6465223a3133372c226b696c6c6564223a747275657d",
+  "wire": "030000000205290000000000007b22657865635f6964223a226531222c22636f6465223a3133372c226b696c6c6564223a747275657d"
+ }
+]

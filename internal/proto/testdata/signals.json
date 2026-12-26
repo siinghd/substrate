@@ -1,0 +1,7 @@
+{
+  "HUP": 1, "INT": 2, "QUIT": 3, "KILL": 9, "USR1": 10, "USR2": 12,
+  "PIPE": 13, "TERM": 15, "CONT": 18, "STOP": 19,
+  "SIGKILL": 9, "sigint": 2, "kill": 9,
+  "9": 9, "64": 64, "SIG9": 9,
+  "": 15, "0": 15, "65": 15, "-9": 15, "nonsense": 15
+}

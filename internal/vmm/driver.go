@@ -14,6 +14,11 @@ var (
 	ErrUnsupported    = errors.New("vmm: capability not supported by driver")
 	ErrMachineGone    = errors.New("vmm: machine exited")
 	ErrSnapshotLocked = errors.New("vmm: lineage locked")
+	// ErrNoCapacity: the node is full. The sandbox is not at fault; try later.
+	ErrNoCapacity = errors.New("vmm: no room for the sandbox")
+	// ErrImageLost: a Restore failed and its pause image cannot be used again. The
+	// disk is intact, so Create starts the sandbox without its memory.
+	ErrImageLost = errors.New("vmm: the pause image cannot be loaded")
 )
 
 // Caps reports what a driver supports; the scheduler refuses placements a
@@ -92,7 +97,9 @@ func (h *ExecHandle) Wait(ctx context.Context) (ExitInfo, error) {
 // Signal sends a POSIX signal name ("TERM", "KILL", ...) to the exec.
 func (h *ExecHandle) Signal(sig string) error { return h.signalFn(sig) }
 
-// WriteStdin feeds the exec's stdin; nil closes it.
+// WriteStdin feeds the exec's stdin; nil closes it, after which signals still
+// work. A write is accepted whole or refused with ErrStdinFull (retry later),
+// ErrStdinClosed or ErrStdinTooLarge. It never waits for the process to read.
 func (h *ExecHandle) WriteStdin(b []byte) error {
 	if h.stdinFn == nil {
 		return ErrUnsupported
@@ -163,6 +170,21 @@ type Driver interface {
 // test doubles) need no change.
 type Cleaner interface {
 	Cleanup(ctx context.Context, sandboxID string) error
+}
+
+// Sweeper is an OPTIONAL driver capability, called at boot before anything is
+// started: remove everything of sandboxes not in keep, disks included, left behind
+// by a crashed node agent. keep names every sandbox that is not destroyed. It must never touch objects the platform did not create,
+// matching only its own id prefix and paths.
+type Sweeper interface {
+	Sweep(ctx context.Context, keep map[string]bool) error
+}
+
+// Readier is an OPTIONAL driver capability: report whether the runtime binary
+// and its prerequisites exist, so a node that cannot run sandboxes says so
+// instead of failing every create.
+type Readier interface {
+	Ready(ctx context.Context) error
 }
 
 // WaitFor polls until fn returns true or the deadline passes; the create/resume

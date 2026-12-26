@@ -225,13 +225,16 @@ func TestDesiredDestroyedConverges(t *testing.T) {
 	}
 }
 
-func TestPressurePauseNewestFirst(t *testing.T) {
+// TestPressurePauseLeastRecentlyActiveFirst replaces a test that wanted the
+// NEWEST sandbox paused. That rule was the bug (G33): the newest one is the most
+// likely to be in use, while one untouched for hours costs nobody anything.
+func TestPressurePauseLeastRecentlyActiveFirst(t *testing.T) {
 	sup, _, st := setup(t)
 	ctx := context.Background()
 	tpl, _ := st.GetTemplate(ctx, "tpl_1")
 
 	base := time.Now()
-	for i, id := range []string{"sb_old", "sb_new"} {
+	for i, id := range []string{"sb_used", "sb_unused"} {
 		ts := base.Add(time.Duration(i) * time.Minute)
 		sb := &store.Sandbox{
 			ID: id, OrgID: "org_1", ProjectID: "prj_1", TemplateID: "tpl_1",
@@ -242,16 +245,21 @@ func TestPressurePauseNewestFirst(t *testing.T) {
 		sup.EnsureRunning(ctx, sb, tpl, nil)
 	}
 
+	// The older sandbox is the one in use, so creation order would pick wrongly.
+	sup.nowFn = func() time.Time { return base.Add(time.Hour) }
+	sup.Touch("sb_used")
+	sup.nowFn = func() time.Time { return base.Add(2 * time.Hour) }
+
 	if !sup.PressurePause(ctx) {
 		t.Fatal("pressure pause found no victim")
 	}
-	victim, _ := st.GetSandbox(ctx, "sb_new")
+	victim, _ := st.GetSandbox(ctx, "sb_unused")
 	if victim.State != store.StatePaused {
-		t.Fatalf("newest sandbox should be paused first: %s", victim.State)
+		t.Fatalf("least recently used sandbox should be paused first: %s", victim.State)
 	}
-	alive, _ := st.GetSandbox(ctx, "sb_old")
+	alive, _ := st.GetSandbox(ctx, "sb_used")
 	if alive.State != store.StateRunning {
-		t.Fatalf("older sandbox disturbed: %s", alive.State)
+		t.Fatalf("sandbox in use disturbed: %s", alive.State)
 	}
 }
 

@@ -13,17 +13,19 @@ import (
 // workdir must NOT let fs ops read or write outside the sandbox root.
 func TestAttackSymlinkEscapeOnFS(t *testing.T) {
 	shim := buildShim(t)
-	d := NewDriver(shim)
+	base := t.TempDir()
+	d := NewDriver(shim, WithTemplateRoots(base))
 
 	outside := t.TempDir()
 	os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("TOPSECRET"), 0o644)
 
-	workdir := t.TempDir()
+	workdir := filepath.Join(base, "rootfs")
 	os.MkdirAll(filepath.Join(workdir, "workspace"), 0o755)
 	os.Symlink(outside, filepath.Join(workdir, "evil-link"))
 
 	spec := vmm.Spec{
 		ID:       "sb_symtest1",
+		WorkDir:  filepath.Join(t.TempDir(), "w"),
 		Template: vmm.TemplateSpec{Name: "t", RootfsPath: workdir, MemMiB: 512, VCPUs: 1},
 	}
 	m, err := d.Create(context.Background(), spec)

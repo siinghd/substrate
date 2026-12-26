@@ -1,6 +1,7 @@
 package billing
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -27,8 +28,11 @@ func TestRateIsExactAtScale(t *testing.T) {
 	u := Usage{
 		RunningSeconds: 2_592_000, // one sandbox-month
 		CPUSeconds:     100_000,
-		MemPeakKB:      2 * 1024 * 1024, // 2 GiB
-		TxBytes:        50e9,            // 50 GB egress
+		// 2 GiB for the whole month. This was MemPeakKB: the test shared the old
+		// formula, peak times total running time, which overbills any org that
+		// runs sandboxes of different sizes.
+		MemKBSeconds: 2 * 1024 * 1024 * 2_592_000,
+		TxBytes:      50e9, // 50 GB egress
 	}
 	now := time.Now()
 	inv, err := Rate("org_1", p, u, now.Add(-720*time.Hour), now)
@@ -168,5 +172,43 @@ func TestNanoToCentsRoundsHalfAwayFromZero(t *testing.T) {
 		if got := nanoToCents(tc.nano); got != tc.want {
 			t.Errorf("nanoToCents(%d) = %d, want %d", tc.nano, got, tc.want)
 		}
+	}
+}
+
+// TestSmallSandboxesAreNotBilledAtTheLargestSize: one 16 GiB sandbox for a
+// minute beside 100 of 128 MiB for an hour is 12.77 GiB-hours. Peak times total
+// running time made it 1,600.
+func TestSmallSandboxesAreNotBilledAtTheLargestSize(t *testing.T) {
+	const gib = 1024 * 1024
+	u := FromRows([]store.UsageRow{
+		{Group: "p1", RunningSeconds: 60, MemPeakKB: 16 * gib, MemKBSeconds: 16 * gib * 60},
+		{Group: "p2", RunningSeconds: 360_000, MemPeakKB: gib / 8, MemKBSeconds: gib / 8 * 360_000},
+	})
+	inv, err := Rate("org", Plan{ID: "p", Currency: "usd", Prices: []Price{{UnitGiBHour, 1_000_000_000}}}, u, time.Now(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := inv.Lines[0].Quantity; q < 12.76 || q > 12.77 || inv.TotalCents != 13 {
+		t.Fatalf("billed %v GiB-hours, %d cents; want 12.77 and 13", q, inv.TotalCents)
+	}
+}
+
+// TestExtremeUsageIsNeverFree: wrapped arithmetic turned the largest usage into a
+// negative amount, which is billed as nothing.
+func TestExtremeUsageIsNeverFree(t *testing.T) {
+	u := FromRows([]store.UsageRow{
+		{TxBytes: math.MaxInt64, RxBytes: math.MaxInt64, MemKBSeconds: math.MaxInt64, CPUSeconds: 1e13},
+		{TxBytes: math.MaxInt64, RxBytes: math.MaxInt64, MemKBSeconds: math.MaxInt64, CPUSeconds: 1e13},
+		{TxBytes: -5, RxBytes: -5, MemKBSeconds: -5, CPUSeconds: -1e14, RunningSeconds: -1},
+	})
+	if u.TxBytes != math.MaxInt64 || u.RxBytes != math.MaxInt64 || u.MemKBSeconds != math.MaxInt64 || u.CPUSeconds != 2e13 || u.RunningSeconds != 0 {
+		t.Fatalf("totals wrapped: %+v", u)
+	}
+	inv, err := Rate("org", testPlan(), u, time.Now(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.TotalCents != nanoToCents(maxNano) {
+		t.Fatalf("total = %d cents: %+v", inv.TotalCents, inv.Lines)
 	}
 }

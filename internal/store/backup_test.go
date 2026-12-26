@@ -1,9 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -151,5 +153,186 @@ func TestRotateBackupsKeepsNewest(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, keep)); err != nil {
 			t.Errorf("rotation deleted a recent backup %s", keep)
 		}
+	}
+}
+
+func backedUpNode(t *testing.T) (Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := OpenSQLite(filepath.Join(dir, "live.db"))
+	must(t, err)
+	t.Cleanup(func() { st.Close() })
+	for i := 0; i < 200; i++ {
+		must(t, st.CreateOrg(context.Background(), &Org{ID: strings.Repeat("x", 100) + time.Duration(i).String(), CreatedAt: jan1}))
+	}
+	dest := filepath.Join(dir, "substrate-20260101T000000Z.db")
+	if _, err := st.(Backuper).Backup(context.Background(), dest); err != nil {
+		t.Fatal(err)
+	}
+	return st, dest
+}
+
+// TestVerifyRejectsUnusableBackups: verification opened the file the way the
+// node does, which creates and migrates whatever is missing, so it passed for
+// a file that was absent, empty or half overwritten.
+func TestVerifyRejectsUnusableBackups(t *testing.T) {
+	ctx := context.Background()
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	if err := VerifyBackup(ctx, missing); err == nil {
+		t.Error("a missing file verified")
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Errorf("verification created the file it was checking: %v", err)
+	}
+
+	for name, damage := range map[string]func([]byte) []byte{
+		"empty":     func([]byte) []byte { return nil },
+		"truncated": func(b []byte) []byte { return b[:len(b)/2] },
+		"overwritten": func(b []byte) []byte {
+			return append(b[:len(b)/2:len(b)/2], bytes.Repeat([]byte{0xa5}, len(b)-len(b)/2)...)
+		},
+		"not a database": func([]byte) []byte { return []byte("hello, this is not a database file") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, dest := backedUpNode(t)
+			b, err := os.ReadFile(dest)
+			must(t, err)
+			must(t, os.WriteFile(dest, damage(b), 0o600))
+			if err := VerifyBackup(ctx, dest); err == nil {
+				t.Fatal("a damaged backup verified")
+			}
+			if _, err := os.Stat(dest + ".bad"); err != nil {
+				t.Errorf("the damaged file was not set aside: %v", err)
+			}
+			if _, err := os.Stat(dest); !os.IsNotExist(err) {
+				t.Errorf("rotation would still count the damaged file: %v", err)
+			}
+		})
+	}
+
+	t.Run("no orgs", func(t *testing.T) {
+		dir := t.TempDir()
+		st, err := OpenSQLite(filepath.Join(dir, "live.db"))
+		must(t, err)
+		must(t, st.Close())
+		if err := VerifyBackup(ctx, filepath.Join(dir, "live.db")); err == nil {
+			t.Fatal("a backup without a single org verified")
+		}
+	})
+}
+
+func TestVerifyDoesNotTouchAGoodBackup(t *testing.T) {
+	_, dest := backedUpNode(t)
+	before, err := os.ReadFile(dest)
+	must(t, err)
+	must(t, VerifyBackup(context.Background(), dest))
+	after, err := os.ReadFile(dest)
+	must(t, err)
+	if !bytes.Equal(before, after) {
+		t.Fatal("verification changed the backup")
+	}
+	entries, err := os.ReadDir(filepath.Dir(dest))
+	must(t, err)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), filepath.Base(dest)+"-") || strings.HasSuffix(e.Name(), ".partial") {
+			t.Errorf("left %s behind", e.Name())
+		}
+	}
+
+	// Being interrupted says nothing about the file.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := VerifyBackup(cancelled, dest); err == nil {
+		t.Fatal("verified under a cancelled context")
+	}
+	if _, err := os.Stat(dest); err != nil {
+		t.Fatalf("an interrupted check set a good backup aside: %v", err)
+	}
+}
+
+func TestBackupDoesNotUseTheWriteConnection(t *testing.T) {
+	st, dest := backedUpNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	must(t, st.Tx(ctx, func(Store) error { // the only write connection is now taken
+		_, err := st.(Backuper).Backup(ctx, dest)
+		return err
+	}))
+}
+
+func TestBackupCountsMustMatch(t *testing.T) {
+	counts := func(n int64) map[string]int64 {
+		return map[string]int64{"orgs": n, "projects": 1, "api_keys": 1, "sandboxes": 1}
+	}
+	must(t, checkCounts(counts(5), counts(4), counts(6)))
+	for _, n := range []int64{0, 3, 7} {
+		if err := checkCounts(counts(n), counts(4), counts(6)); err == nil {
+			t.Errorf("accepted %d orgs when the database had 4 to 6", n)
+		}
+	}
+}
+
+func TestRotateHandlesEachKindOfFile(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 5; i++ {
+		base := strings.TrimSuffix(BackupName("substrate-", jan1.Add(time.Duration(i)*time.Hour)), ".db")
+		for _, ext := range []string{".db", ".dump", ".db.bad"} {
+			must(t, os.WriteFile(filepath.Join(dir, base+ext), []byte("x"), 0o600))
+		}
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "node.db.pre-upgrade-v0"), []byte("x"), 0o600))
+	_, err := RotateBackups(dir, "substrate-", 3)
+	must(t, err)
+	for pattern, want := range map[string]int{"*.db": 3, "*.dump": 3, "*.bad": 2, "*.pre-upgrade-v0": 1} {
+		if got, _ := filepath.Glob(filepath.Join(dir, pattern)); len(got) != want {
+			t.Errorf("%d files match %s, want %d", len(got), pattern, want)
+		}
+	}
+}
+
+// TestKilledBackupsAreCleanedUp: every attempt has its own name, so what a kill
+// left behind stayed for ever, with tenants' data in it, until the disk was full.
+func TestKilledBackupsAreCleanedUp(t *testing.T) {
+	st, dest := backedUpNode(t)
+	dir := filepath.Dir(dest)
+	put := func(name string, age time.Duration) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		must(t, os.WriteFile(path, []byte("x"), 0o600))
+		at := time.Now().Add(-age)
+		must(t, os.Chtimes(path, at, at))
+		return path
+	}
+	exists := func(path string) bool { _, err := os.Stat(path); return err == nil }
+	next := filepath.Join(dir, BackupName("substrate-", jan1.Add(time.Hour)))
+
+	stale := []string{
+		put(BackupName("substrate-", jan1.Add(time.Minute))+".partial", time.Minute),
+		put(BackupName("substrate-", jan1.Add(time.Minute))+".partial-journal", time.Minute),
+	}
+	kept := []string{
+		dest,
+		put(BackupName("substrate-cell-", jan1)+".partial", time.Minute), // of another series
+		put("substrate-notes.partial", time.Minute),
+		put(BackupName("substrate-", jan1)+".bad", time.Minute),
+	}
+	_, err := st.(Backuper).Backup(context.Background(), next)
+	must(t, err)
+	for _, p := range stale {
+		if exists(p) {
+			t.Errorf("%s was left behind", filepath.Base(p))
+		}
+	}
+	for _, p := range append(kept, next) {
+		if !exists(p) {
+			t.Errorf("%s was deleted", filepath.Base(p))
+		}
+	}
+
+	// Two cells may share a directory: what may still be written stays.
+	fresh, old := put(BackupName("c-", jan1)+".partial", time.Hour), put(BackupName("c-", jan1.Add(time.Hour))+".partial", 7*time.Hour)
+	must(t, removeStalePartials(filepath.Join(dir, BackupName("c-", jan1.Add(2*time.Hour))), stalePartialAge))
+	if !exists(fresh) || exists(old) {
+		t.Errorf("fresh kept: %v, old kept: %v; want true, false", exists(fresh), exists(old))
 	}
 }

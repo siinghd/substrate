@@ -1,0 +1,173 @@
+# Alerts for Substrate nodes and cells. docs/OBSERVABILITY.md says what to do
+# about each one. A test checks that every metric and runbook link here exists.
+groups:
+  - name: substrate-billing
+    rules:
+      - alert: SubstrateUsageSamplesDropped
+        expr: increase(substrate_usage_samples_dropped_total[15m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} discarded usage samples: that usage is never billed"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateusagesamplesdropped
+      - alert: SubstrateUsageUnreadable
+        expr: increase(substrate_usage_samples_missing_total[1h]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has sandboxes whose CPU and memory are not billed"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateusageunreadable
+      - alert: SubstrateEgressUnreadable
+        expr: increase(substrate_usage_net_read_errors_total[10m]) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} cannot read the traffic of its sandboxes"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateegressunreadable
+      - alert: SubstrateUsageFlushFailing
+        expr: increase(substrate_usage_flush_errors_total[10m]) > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} cannot write usage to its database"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateusageflushfailing
+      - alert: SubstrateNodeRecordsDropped
+        # increase() does not see the first record, which creates the series.
+        expr: |
+          increase(substrate_cell_node_records_dropped_total[1h]) > 0
+            or (substrate_cell_node_records_dropped_total unless substrate_cell_node_records_dropped_total offset 1h)
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} drops records of its nodes: {{ $labels.reason }}"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratenoderecordsdropped
+
+  - name: substrate-availability
+    rules:
+      - alert: SubstrateDown
+        expr: up{job=~"substrate.*"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} does not answer"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratedown
+      - alert: SubstrateStartsFailing
+        expr: |
+          sum by (instance, tier) (rate(substrate_sandbox_starts_total{outcome="error"}[10m]))
+            / sum by (instance, tier) (rate(substrate_sandbox_starts_total[10m])) > 0.05
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }}: more than 5% of {{ $labels.tier }} sandbox starts fail"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratestartsfailing
+      - alert: SubstrateSandboxesGivenUp
+        expr: substrate_sandboxes_start_failed > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} has given up starting {{ $value }} sandboxes"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratesandboxesgivenup
+      - alert: SubstrateNodeDown
+        expr: substrate_cell_nodes{status="down"} > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} nodes of {{ $labels.instance }} do not report"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratenodedown
+      - alert: SubstrateNodeCutOff
+        expr: substrate_node_cell_heartbeat_timestamp_seconds > 0 and time() - substrate_node_cell_heartbeat_timestamp_seconds > 120
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} runs, but its cell does not hear from it"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratenodecutoff
+      - alert: SubstrateSandboxesLost
+        expr: increase(substrate_cell_sandboxes_lost_total[1h]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} sandboxes were lost with their node"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratesandboxeslost
+      - alert: SubstrateNodeLossesWithheld
+        expr: substrate_cell_node_losses_withheld > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} hears nothing from most of its nodes, and gives none of them up"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratenodelosseswithheld
+      - alert: SubstrateServerErrors
+        expr: |
+          sum by (instance) (rate(substrate_http_errors_total[10m]))
+            / sum by (instance) (rate(substrate_http_requests_total[10m])) > 0.02
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} answers more than 2% of API requests with a 5xx"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateservererrors
+      - alert: SubstrateReconcileBacklog
+        expr: min_over_time(substrate_reconcile_queue_depth[15m]) > 50
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} falls behind on starting, pausing and destroying sandboxes"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratereconcilebacklog
+      - alert: SubstrateColdStartSlow
+        expr: histogram_quantile(0.5, sum by (instance, le) (rate(substrate_restore_latency_ms_bucket[15m]))) > 300
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: median sandbox start is above 300 ms"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratecoldstartslow
+      - alert: SubstrateVersionSkew
+        expr: count(count by (version) (substrate_build_info)) > 1
+        for: 1d
+        labels: {severity: warning}
+        annotations:
+          summary: "more than one Substrate version has been running for a day"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateversionskew
+
+  - name: substrate-security
+    rules:
+      - alert: SubstrateAgentAuthFailed
+        expr: increase(substrate_driver_errors_total{op="agent_auth_failed"}[15m]) > 5
+        labels: {severity: critical}
+        annotations:
+          summary: "something inside a sandbox on {{ $labels.instance }} poses as its agent"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateagentauthfailed
+      - alert: SubstrateCrossTenantDenied
+        expr: increase(substrate_cell_cross_tenant_denied_total[15m]) > 5
+        labels: {severity: warning}
+        annotations:
+          summary: "a tenant repeatedly asks {{ $labels.instance }} for sandboxes of others"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratecrosstenantdenied
+      - alert: SubstrateAbuseSignal
+        # increase() does not see the first signal, which creates the series.
+        expr: |
+          increase(substrate_abuse_signals_total[1h]) > 0
+            or (substrate_abuse_signals_total unless substrate_abuse_signals_total offset 1h)
+        labels: {severity: warning}
+        annotations:
+          summary: "a sandbox on {{ $labels.instance }} matches the abuse rule {{ $labels.rule }}"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateabusesignal
+      - alert: SubstrateAuditEventsDropped
+        expr: increase(substrate_events_dropped_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} lost audit events"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substrateauditeventsdropped
+
+  - name: substrate-backup
+    rules:
+      # Not where backups are turned off. "unless", so that an instance that does
+      # not say, such as one of an older version, still raises the alert.
+      - alert: SubstrateBackupFailing
+        expr: substrate_backup_ok == 0 unless on (job, instance) substrate_backup_enabled == 0
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "the last database backup on {{ $labels.instance }} failed"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratebackupfailing
+      # Twice the default interval of an hour: raise it with backup.interval_mins.
+      # A loop that has stopped reports no failure, so the age is checked too.
+      - alert: SubstrateBackupStale
+        expr: |
+          time() - substrate_backup_last_success_timestamp_seconds > 7200
+            unless on (job, instance) substrate_backup_enabled == 0
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has no recent database backup"
+          runbook_url: https://github.com/substrate-sh/substrate/blob/main/docs/OBSERVABILITY.md#substratebackupstale

@@ -4,6 +4,7 @@ package logging
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -62,10 +63,22 @@ func (l *Logger) With(kv ...any) *Logger {
 	}
 	for i := 0; i+1 < len(kv); i += 2 {
 		if k, ok := kv[i].(string); ok {
-			n.fields[k] = kv[i+1]
+			n.fields[k] = loggable(kv[i+1])
 		}
 	}
 	return n
+}
+
+// loggable replaces values that encoding/json would render as {} or as their
+// internals with the text they define for themselves.
+func loggable(v any) any {
+	switch v.(type) {
+	case json.Marshaler: // has a JSON form of its own, e.g. time.Time
+		return v
+	case error, fmt.Stringer:
+		return fmt.Sprint(v) // unlike a direct call, survives a nil pointer
+	}
+	return v
 }
 
 func (l *Logger) log(lv Level, msg string, kv ...any) {
@@ -82,12 +95,18 @@ func (l *Logger) log(lv Level, msg string, kv ...any) {
 	}
 	for i := 0; i+1 < len(kv); i += 2 {
 		if k, ok := kv[i].(string); ok {
-			rec[k] = kv[i+1]
+			rec[k] = loggable(kv[i+1])
 		}
 	}
 	b, err := json.Marshal(rec)
 	if err != nil {
-		return
+		// One unsupported value must not cost the whole record.
+		for k, v := range rec {
+			rec[k] = fmt.Sprint(v)
+		}
+		if b, err = json.Marshal(rec); err != nil {
+			b = []byte(`{"lvl":"error","msg":"log record could not be encoded"}`)
+		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()

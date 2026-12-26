@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,11 +25,48 @@ type netnsProvider struct {
 	nsDir   string
 	withTap bool
 	log     *logging.Logger
+	// lock is held, by keeping the file open, for the life of the process.
+	lock *os.File
+}
+
+// netnsLockPath is host-wide, not per data directory: the nftables table and
+// the interface names are too, so two node agents on one host would sweep and
+// overwrite each other's sandboxes even with separate data directories.
+const netnsLockPath = "/run/substrate-netns.lock"
+
+func acquireNetnsLock(path string) (*os.File, error) {
+	f, err := lockFile(path)
+	if errors.Is(err, errLocked) {
+		return nil, fmt.Errorf("another noded is managing sandbox networks on this host: %w", err)
+	}
+	return f, err
+}
+
+// netnsOptions maps the configuration to the manager's options.
+func netnsOptions(cfg *config.Config) netns.Options {
+	allow := make([]netns.AllowRule, 0, len(cfg.Network.EgressAllow))
+	for _, r := range cfg.Network.EgressAllow {
+		allow = append(allow, netns.AllowRule{CIDR: r.CIDR, Proto: r.Proto, Port: r.Port})
+	}
+	return netns.Options{
+		// Only the hv tier wants a tap: a Firecracker guest attaches its
+		// virtio-net device to one. gVisor attaches netstack straight to the
+		// veth, and a second interface in the namespace makes its choice
+		// ambiguous.
+		WithTap:       cfg.Driver.Name == "firecracker",
+		MTU:           cfg.Network.MTU,
+		Uplink:        cfg.Network.UplinkInterface,
+		Policy:        cfg.Network.EgressPolicy,
+		Allow:         allow,
+		DNS:           cfg.Network.DNSServers,
+		BandwidthMbit: cfg.Network.BandwidthMbit,
+	}
 }
 
 // newNetnsProvider builds the provider for a driver tier, or returns nil when
-// networking is disabled.
-func newNetnsProvider(cfg *config.Config, log *logging.Logger) (*netnsProvider, error) {
+// networking is disabled. keep names the sandboxes whose machines were taken
+// over from the previous process; every other leftover network is removed.
+func newNetnsProvider(ctx context.Context, cfg *config.Config, log *logging.Logger, keep map[string]bool) (*netnsProvider, error) {
 	// The process tier is not an isolation boundary -- guest code runs as the
 	// node agent's own user on the host, sharing its network stack. A
 	// per-sandbox namespace there isolates nothing that is not already shared,
@@ -51,35 +90,52 @@ func newNetnsProvider(cfg *config.Config, log *logging.Logger) (*netnsProvider, 
 				"run noded as root, or set network.enabled=false to run sandboxes with no network",
 			os.Geteuid())
 	}
-	// Only the hv tier wants a tap: a Firecracker guest attaches its
-	// virtio-net device to one. gVisor attaches netstack straight to the veth,
-	// and a second interface in the namespace makes its choice ambiguous.
-	withTap := cfg.Driver.Name == "firecracker"
-	mgr, err := netns.NewManagerWithOptions(cfg.Network.NodeBlockCIDR, netns.Options{
-		WithTap: withTap,
-		MTU:     cfg.Network.MTU,
-		Uplink:  cfg.Network.UplinkInterface,
-	})
+	opts := netnsOptions(cfg)
+	mgr, err := netns.NewManagerWithOptions(cfg.Network.NodeBlockCIDR, opts)
 	if err != nil {
 		return nil, err
 	}
-	// Node-wide egress: ip_forward, NAT for the block, and a FORWARD accept.
-	// Done once, here, because without it a sandbox can ping and nothing else
-	// -- DNS and every TCP connection time out against the host's own DROP
-	// policy, which is what ufw and Docker both leave behind.
-	if err := mgr.EnsureNodeEgress(); err != nil {
-		return nil, fmt.Errorf("program node egress: %w", err)
+	if opts.Policy == netns.PolicyAllowlist && len(opts.Allow) == 0 {
+		log.Warn("egress policy is allowlist with no allowed destinations; sandboxes can reach nothing")
 	}
-	if err := mgr.EnsureBaseRuleset(); err != nil {
-		return nil, fmt.Errorf("program base ruleset: %w", err)
+	lock, err := acquireNetnsLock(netnsLockPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := programNode(ctx, mgr, keep); err != nil {
+		lock.Close()
+		return nil, err
 	}
 	capacity, err := netns.BlockCapacity(cfg.Network.NodeBlockCIDR)
 	if err != nil {
+		lock.Close()
 		return nil, err
 	}
 	log.Info("sandbox networking programmed",
-		"block", cfg.Network.NodeBlockCIDR, "capacity_sandboxes", capacity, "tap", withTap)
-	return &netnsProvider{mgr: mgr, nsDir: "/var/run/netns", withTap: withTap, log: log}, nil
+		"block", cfg.Network.NodeBlockCIDR, "capacity_sandboxes", capacity, "tap", opts.WithTap,
+		"egress_policy", opts.Policy, "bandwidth_mbit", opts.BandwidthMbit)
+	return &netnsProvider{mgr: mgr, nsDir: netnsDir, withTap: opts.WithTap, log: log, lock: lock}, nil
+}
+
+// programNode prepares the host once, before the first sandbox. The order is
+// deliberate: leftovers of a previous process are removed before anything can
+// be given their addresses, and forwarding is enabled last, when the policy
+// that restricts it is in place.
+func programNode(ctx context.Context, mgr *netns.Manager, keep map[string]bool) error {
+	if err := mgr.Preflight(ctx); err != nil {
+		return err
+	}
+	// Sweep also programs the base ruleset.
+	if err := mgr.Sweep(ctx, keep); err != nil {
+		return fmt.Errorf("remove leftover sandbox networks: %w", err)
+	}
+	if err := mgr.CheckBlock(ctx); err != nil {
+		return err
+	}
+	if err := mgr.EnsureNodeEgress(); err != nil {
+		return fmt.Errorf("program node egress: %w", err)
+	}
+	return nil
 }
 
 func (p *netnsProvider) Setup(sandboxID string) (*vmm.NetInfo, error) {
@@ -99,6 +155,21 @@ func (p *netnsProvider) Setup(sandboxID string) (*vmm.NetInfo, error) {
 }
 
 func (p *netnsProvider) Teardown(sandboxID string) error { return p.mgr.Teardown(sandboxID) }
+
+// Counters reports traffic totals by sandbox id, for usage metering.
+func (p *netnsProvider) Counters(ctx context.Context) (map[string]netns.Counters, error) {
+	return p.mgr.Counters(ctx)
+}
+
+// PacketsSent reports packet totals by sandbox id, for abuse detection.
+func (p *netnsProvider) PacketsSent(ctx context.Context) (map[string]uint64, error) {
+	return p.mgr.PacketsSent(ctx)
+}
+
+// SetBlocked replaces the set of sandboxes cut off from the network.
+func (p *netnsProvider) SetBlocked(ctx context.Context, ids map[string]bool) error {
+	return p.mgr.SetBlocked(ctx, ids)
+}
 
 // GuestIP resolves a live sandbox's own address, for the preview gateway.
 //

@@ -2,193 +2,293 @@ package firecracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/substrate-sh/substrate/internal/logging"
+	"github.com/substrate-sh/substrate/internal/metrics"
 	"github.com/substrate-sh/substrate/internal/vmm"
 )
 
-func ioCopy(dst io.Writer, src io.Reader) (int64, error) { return io.Copy(dst, src) }
-
 type machine struct {
+	drv  *Driver
 	spec vmm.Spec
 	j    jailDirs
 	cli  *Client
-	sess *vmm.GuestSession
+	proc *vmmProc
 	log  *logging.Logger
 
-	// fcBin is the resolved Firecracker exec-file (proc fallback matching);
-	// pidFile is the host path of the pidfile Firecracker writes inside its
-	// jail. Both are set at spawn and immutable afterwards.
-	fcBin   string
-	pidFile string
+	// sess is REPLACED on reconnect, so every use goes through session().
+	sessMu sync.RWMutex
+	sess   *vmm.GuestSession
+	ended  bool
 
-	mu       sync.Mutex
-	done     chan struct{}
-	doneOnce sync.Once
-	killed   bool
+	// opMu is held while pausing. A paused guest answers no heartbeat, so its
+	// session drops, and supervise must not mistake that for a dead agent.
+	opMu sync.Mutex
+
+	// stopReason says why we are stopping the VMM: stopKilled or stopPaused.
+	// Unset, an exit is the VMM's own doing. It only affects logs and metrics.
+	stopReason atomic.Value
+	done       chan struct{}
+	doneOnce   sync.Once
 }
 
-func newMachine(spec vmm.Spec, j jailDirs, cli *Client, sess *vmm.GuestSession, log *logging.Logger) *machine {
-	return &machine{
-		spec: spec, j: j, cli: cli, sess: sess, log: log,
-		done: make(chan struct{}),
-	}
-}
-
-// vmmPollInterval is how often the supervisor checks that the VMM is still
-// alive. A var so tests need not wait it out.
-var vmmPollInterval = 2 * time.Second
-
-// supervise closes Done() when the VMM process disappears without us killing
-// it.
-//
-// Done() previously closed ONLY inside Kill, so an unexpectedly dead microVM —
-// a Firecracker crash, an OOM kill, an operator's stray SIGKILL — was pinned
-// "live" forever: the reconciler's watch goroutine never fired, the supervisor's
-// machine map kept the entry, and because Get() still reported it live, nothing
-// ever restarted the sandbox. The sandbox was gone and the platform did not
-// know.
-//
-// Started only once a pid has actually been observed; with no pidfile we cannot
-// distinguish "dead" from "never seen", and guessing would kill healthy
-// machines.
-func (m *machine) supervise() {
-	pid := m.vmmPID()
-	if pid <= 0 {
-		// Give the daemonized VMM a moment to write its pidfile.
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) && pid <= 0 {
-			time.Sleep(50 * time.Millisecond)
-			select {
-			case <-m.done:
-				return
-			default:
-			}
-			pid = m.vmmPID()
-		}
-	}
-	if pid <= 0 {
-		m.log.Warn("no vmm pidfile; cannot supervise liveness", "sandbox", m.spec.ID)
-		return
-	}
-	t := time.NewTicker(vmmPollInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-m.done:
-			return
-		case <-t.C:
-		}
-		if processAlive(pid) {
-			continue
-		}
-		m.log.Warn("vmm exited unexpectedly", "sandbox", m.spec.ID, "pid", pid)
-		m.markDead()
-		return
-	}
-}
-
-// markDead records an exit we did not cause: tear down the guest session and
-// close Done so the reconciler can converge, but do not try to kill a process
-// that is already gone.
-func (m *machine) markDead() {
-	m.mu.Lock()
-	m.killed = true
-	m.mu.Unlock()
-	m.sess.Close()
-	m.doneOnce.Do(func() { close(m.done) })
-}
-
-// processAlive reports whether pid still exists. signal 0 performs the
-// permission and existence checks without delivering anything.
-func processAlive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || err == syscall.EPERM
-}
-
-// Cleanup removes this sandbox's entire jail tree.
-func (m *machine) Cleanup() error {
-	return os.RemoveAll(m.j.tree())
-}
+const (
+	stopKilled = "killed"
+	stopPaused = "paused"
+	stopExited = "exited"
+)
 
 var _ vmm.Machine = (*machine)(nil)
 
 func (m *machine) ID() string { return m.spec.ID }
 func (m *machine) Caps() vmm.Caps {
-	return vmm.Caps{Tier: "hv", Pause: true, Snapshot: true}
+	return vmm.Caps{Tier: tierName, Pause: true, Snapshot: true}
+}
+func (m *machine) Done() <-chan struct{} { return m.done }
+
+// VMMpid reports the VMM's host pid, for the usage sampler.
+func (m *machine) VMMpid() (int, bool) {
+	if m.proc.exited() {
+		return 0, false
+	}
+	return m.proc.pid, true
+}
+
+// session returns the current guest session. Nothing may keep the pointer.
+func (m *machine) session() *vmm.GuestSession {
+	m.sessMu.RLock()
+	defer m.sessMu.RUnlock()
+	return m.sess
+}
+
+// setSession installs a replacement, unless the machine ended in the meantime.
+func (m *machine) setSession(s *vmm.GuestSession) bool {
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	if m.ended {
+		return false
+	}
+	m.sess = s
+	return true
+}
+
+// whyStopped names the reason for an exit that has happened.
+func (m *machine) whyStopped() string {
+	if reason, _ := m.stopReason.Load().(string); reason != "" {
+		return reason
+	}
+	return stopExited
+}
+
+// finish releases everything once the VMM process is known to be gone.
+func (m *machine) finish() {
+	m.doneOnce.Do(func() {
+		metrics.IncSandboxStop(tierName, m.whyStopped())
+		m.sessMu.Lock()
+		m.ended = true
+		sess := m.sess
+		m.sessMu.Unlock()
+		sess.Close()
+		m.cli.Close()
+		close(m.done)
+	})
+}
+
+// supervise keeps the machine honest about being alive.
+//
+// Done fires when the VMM exits for any reason; a crashed microVM would
+// otherwise stay "live" for ever and never be restarted. A dropped guest session
+// on a live VMM is repaired, because without one every exec and file call fails
+// while the sandbox still reports running.
+func (m *machine) supervise() {
+	t := time.NewTicker(m.drv.cfg.PollInterval)
+	defer t.Stop()
+	for {
+		dropped := false
+		select {
+		case <-m.done:
+			return
+		case <-t.C:
+		case <-m.session().Done():
+			dropped = true
+		}
+		if m.proc.exited() {
+			if m.whyStopped() == stopExited {
+				m.log.Warn("vmm exited unexpectedly", "sandbox", m.spec.ID, "pid", m.proc.pid)
+			}
+			m.finish()
+			return
+		}
+		if dropped {
+			m.reconnect()
+		}
+	}
+}
+
+// reconnect replaces a dropped guest session. If the agent does not come back
+// within the driver's reconnectWindow it stops the VMM, and the reconciler then
+// boots the sandbox from its disk.
+func (m *machine) reconnect() {
+	// guestd serves one connection at a time; it only accepts the next one once
+	// it has seen the old one close.
+	m.session().Close()
+	deadline := time.Now().Add(m.drv.reconnectWindow)
+	var lastErr error
+	for {
+		if m.proc.exited() {
+			return // supervise handles it on the next pass
+		}
+		if !m.opMu.TryLock() {
+			// A pause is running. It ends with the VMM stopped or the guest
+			// resumed; only from then on is silence the agent's fault.
+			deadline = time.Now().Add(m.drv.reconnectWindow)
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if time.Now().After(deadline) {
+			defer m.opMu.Unlock()
+			m.log.Error("guest agent did not come back; stopping the vmm",
+				"sandbox", m.spec.ID, "err", fmt.Sprint(lastErr))
+			if err := m.Kill(); err != nil {
+				m.log.Error("could not stop the vmm", "sandbox", m.spec.ID, "err", err.Error())
+			}
+			return
+		}
+		m.opMu.Unlock()
+
+		sess, err := connectGuest(context.Background(), dialInJail(m.j, fcVsockUDSInChroot), 2*time.Second)
+		if err == nil {
+			if _, err = sess.Hello(10 * time.Second); err == nil {
+				if !m.setSession(sess) {
+					sess.Close()
+					return
+				}
+				metrics.IncAgentReconnect(tierName)
+				m.log.Info("guest agent reconnected", "sandbox", m.spec.ID)
+				return
+			}
+			sess.Close()
+		}
+		lastErr = err
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func (m *machine) Exec(ctx context.Context, spec vmm.ExecSpec) (*vmm.ExecHandle, error) {
-	return m.sess.Exec(ctx, spec)
+	return m.session().Exec(ctx, spec)
 }
 
-func (m *machine) Fs() *vmm.FsClient     { return m.sess.Fs() }
-func (m *machine) Ports() []vmm.PortInfo { p, _ := m.sess.WaitPorts(0); return p }
+func (m *machine) Fs() *vmm.FsClient     { return m.session().Fs() }
+func (m *machine) Ports() []vmm.PortInfo { p, _ := m.session().WaitPorts(0); return p }
 
 func (m *machine) Reseed(ctx context.Context, vmgenid string) (vmm.ReseedAck, error) {
-	return m.sess.Reseed(vmgenid, 10*time.Second)
+	return m.session().Reseed(vmgenid, 10*time.Second)
 }
 
 func (m *machine) Metrics(ctx context.Context) (*vmm.GuestMetrics, error) {
-	gm, ok := m.sess.LatestMetrics()
+	gm, ok := m.session().LatestMetrics()
 	if !ok {
 		return nil, fmt.Errorf("no guest metrics yet")
 	}
 	return gm, nil
 }
 
-// Pause takes a full snapshot into the jail's snapshots dir and stops the VMM.
-// The caller chunkifies the files into the snapstore afterwards.
+// Pause writes a full snapshot into the jail and stops the VMM.
 //
-// Snapshots physically live INSIDE the jail chroot (the jailed VMM can only
-// touch paths under its root); the returned ref carries the HOST view of
-// those files so the chunkifier can read them and Restore can hand them
-// back. destDir is accepted for interface compatibility but the jail layout
-// is the driver's private knowledge. The previous version passed host paths
-// verbatim to the chrooted VMM — files it literally could not see — so
-// pause silently failed in jailed production mode.
+// The files stay in the jail because the VMM can reach nothing else, so destDir
+// is not used; ExportSnapshot makes copies elsewhere. The ref holds their host
+// paths and is good for one Restore. On error the guest is running again, or, if
+// it could not be resumed, the VMM is stopped and Done fires.
 func (m *machine) Pause(ctx context.Context, destDir string) (string, error) {
 	_ = destDir
-	if err := os.MkdirAll(m.j.snapshots(), 0o755); err != nil {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.proc.exited() {
+		return "", vmm.ErrMachineGone
+	}
+	uid, gid, err := m.drv.uidFor(m.j)
+	if err != nil {
 		return "", err
 	}
-	// Firecracker REFUSES to snapshot a running microVM: the guest has to be
-	// paused first, or /snapshot/create returns 400. This step was missing, so
-	// pause could never have worked against a real VMM — and because the fake
-	// answered 204 to everything, no test noticed. Idle-pause and
-	// pressure-pause both route through here, so the entire scale-to-zero
-	// story depended on a call that always failed.
+	r, err := m.j.openRoot()
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	gen := newGeneration()
+	if err := m.drv.ensureVMMDir(r, gen.dir(), uid, gid); err != nil {
+		return "", fmt.Errorf("prepare pause image: %w", err)
+	}
+	if err := m.snapshotAndStop(ctx, r, gen); err != nil {
+		metrics.IncDriverError(tierName, "pause")
+		m.unpause(ctx)
+		if rerr := r.RemoveAll(inRoot(gen.dir())); rerr != nil {
+			m.log.Warn("could not remove a failed pause image", "sandbox", m.spec.ID, "err", rerr.Error())
+		}
+		return "", err
+	}
+	m.finish()
+	if err := pruneGenerations(r, gen); err != nil {
+		m.log.Warn("could not remove old pause images", "sandbox", m.spec.ID, "err", err.Error())
+	}
+	return gen.ref(m.j), nil
+}
+
+func (m *machine) snapshotAndStop(ctx context.Context, r *os.Root, gen generation) error {
+	// Firecracker refuses to snapshot a running microVM.
 	if err := m.cli.PatchVM(ctx, VMState{State: "Paused"}); err != nil {
-		return "", fmt.Errorf("pause vm: %w", err)
+		return fmt.Errorf("pause vm: %w", err)
 	}
 	if err := m.cli.CreateSnapshot(ctx, SnapshotCreate{
-		MemFilePath:  fcSnapshotsInChroot + "/memfile",
-		SnapshotPath: fcSnapshotsInChroot + "/snapshot",
-		Type:         "Full",
-	}); err != nil {
-		// Leave the guest running rather than frozen: a failed pause must not
-		// cost the tenant a working sandbox.
-		if rerr := m.cli.PatchVM(ctx, VMState{State: "Resumed"}); rerr != nil {
-			m.log.Warn("could not resume after a failed snapshot; guest left paused",
-				"sandbox", m.spec.ID, "err", rerr.Error())
+		MemFilePath: gen.mem(), SnapshotPath: gen.state(), Type: "Full",
+	}, snapshotTimeout(m.spec.Template.MemMiB)); err != nil {
+		return fmt.Errorf("snapshot create: %w", err)
+	}
+	// Firecracker syncs the files' contents, but not the directories naming
+	// them. Do it before the only other copy of this memory is destroyed.
+	for _, p := range []string{gen.mem(), gen.state()} {
+		f, err := openRegular(r, p)
+		if err != nil {
+			return fmt.Errorf("pause image is incomplete: %w", err)
 		}
-		return "", fmt.Errorf("snapshot create: %w", err)
+		f.Close()
 	}
+	for _, dir := range []string{gen.dir(), fcSnapshotsInChroot} {
+		if err := syncInRoot(r, dir); err != nil {
+			return fmt.Errorf("sync pause image: %w", err)
+		}
+	}
+	m.stopReason.Store(stopPaused)
+	return m.proc.kill()
+}
+
+// unpause gets the guest running again after a failed pause.
+//
+// It must not use the caller's context: a caller who hung up is the likeliest
+// reason the pause failed, and the guest would stay frozen. Nor can it assume
+// the pause never took effect, since the reply may be all that was lost. An
+// interrupted snapshot is finished before Firecracker looks at the next request,
+// so the wait allows for that too.
+func (m *machine) unpause(ctx context.Context) {
+	m.stopReason.Store("")
+	if m.proc.exited() {
+		return
+	}
+	err := m.cli.ResumeAfterSnapshot(context.WithoutCancel(ctx), snapshotTimeout(m.spec.Template.MemMiB))
+	if err == nil {
+		return
+	}
+	m.log.Error("could not resume the guest after a failed pause; stopping it",
+		"sandbox", m.spec.ID, "err", err.Error())
 	if err := m.Kill(); err != nil {
-		return "", err
+		m.log.Error("could not stop the frozen vmm", "sandbox", m.spec.ID, "err", err.Error())
 	}
-	mem := filepath.Join(m.j.snapshots(), "memfile")
-	snap := filepath.Join(m.j.snapshots(), "snapshot")
-	return mem + "|" + snap, nil
 }
 
 func (m *machine) Shutdown(ctx context.Context) error {
@@ -202,107 +302,18 @@ func (m *machine) Shutdown(ctx context.Context) error {
 	return m.Kill()
 }
 
-func (m *machine) Kill() error {
-	m.mu.Lock()
-	if m.killed {
-		m.mu.Unlock()
-		return nil
-	}
-	m.killed = true
-	m.mu.Unlock()
-
-	m.sess.Close()
-	_ = m.terminateVMM()
-	m.doneOnce.Do(func() { close(m.done) })
-	return nil
-}
-
-// terminateVMM stops the exact VMM process for THIS sandbox.
+// Kill stops the VMM and returns nil only once the process is gone.
 //
-// The previous implementation ran `pkill -f --id <id>` — which can never
-// match (the jailer execve's Firecracker with only the post-`--` args, so no
-// `--id` remains in the live cmdline) — and then, on any match, executed
-// syscall.Kill(-1, SIGKILL): a signal to EVERY process the agent may reach.
-// On a root node that massacre kills all other sandboxes' VMMs plus host
-// daemons. Both halves are gone: the VMM pid is captured at spawn from the
-// Firecracker pidfile inside the jail and killed by exact pid.
-func (m *machine) terminateVMM() error {
-	pid := m.vmmPID()
-	if pid <= 0 {
-		// No pidfile (crashed VMM, ancient Firecracker): fall back to a scan
-		// keyed on exe path AND jail root — still an exact-match kill, never
-		// a pattern kill.
-		m.log.Warn("vmm pidfile missing; scanning proc", "sandbox", m.spec.ID)
-		pid = findVMMProc(resolveBin(m.specFirecrackerBin()), m.j.root())
+// On error the machine stays live and Kill can be repeated. Callers must not
+// free the sandbox's disk or network then: the VMM may still be using them.
+func (m *machine) Kill() error {
+	// An exit that supervise has not noticed yet was not caused by this call.
+	if !m.proc.exited() {
+		m.stopReason.Store(stopKilled)
 	}
-	if pid <= 0 {
-		// Neither the pidfile nor the /proc scan (exe + chroot match) found a
-		// process for this jail, which means it is genuinely gone. Returning an
-		// error here would fail every legitimate pause of an already-exited
-		// VMM, so this stays a no-op -- but it is logged, because "we could not
-		// find it" and "it is not running" are only the same thing if the scan
-		// is reliable.
-		m.log.Warn("no VMM process found for this jail; assuming it already exited",
-			"sandbox", m.spec.ID, "jail", m.j.root())
-		return nil
+	if err := m.proc.kill(); err != nil {
+		return failed("kill", errors.Join(fmt.Errorf("sandbox %s is still running", m.spec.ID), err))
 	}
-	if !confirmProc(pid, resolveBin(m.specFirecrackerBin()), m.j.root()) {
-		// Never signal an unverified pid as root: the pidfile is not proof of
-		// identity, and a recycled pid could be another tenant's VMM.
-		m.log.Error("stale vmm pidfile; refusing to kill an unverified pid",
-			"sandbox", m.spec.ID, "pid", pid)
-		return fmt.Errorf("vmm pid %d for %s could not be verified", pid, m.spec.ID)
-	}
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-		return fmt.Errorf("kill vmm pid %d: %w", pid, err)
-	}
+	m.finish()
 	return nil
 }
-
-// specFirecrackerBin returns the configured exec-file for proc matching.
-func (m *machine) specFirecrackerBin() string { return m.fcBin }
-
-// vmmPID reads the daemonized Firecracker pid written into the jail at boot.
-func (m *machine) vmmPID() int {
-	b, err := os.ReadFile(m.pidFile)
-	if err != nil {
-		return 0
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || n <= 1 {
-		return 0
-	}
-	return n
-}
-
-const procPseudoPrefix = "/proc/"
-
-// findVMMProc locates the one process whose resolved exe is firecrackerBin and
-// whose chroot root is jailRoot. O(running processes) per call, called only
-// when the pidfile is missing. Returns 0 when nothing matches.
-func findVMMProc(firecrackerBin, jailRoot string) int {
-	entries, err := os.ReadDir(procPseudoPrefix[:len(procPseudoPrefix)-1])
-	if err != nil {
-		return 0
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 1 {
-			continue
-		}
-		exe, err := os.Readlink(filepath.Join(procPseudoPrefix, e.Name(), "exe"))
-		if err != nil || exe != firecrackerBin {
-			continue
-		}
-		root, err := os.Readlink(filepath.Join(procPseudoPrefix, e.Name(), "root"))
-		if err == nil && root == jailRoot {
-			return pid
-		}
-	}
-	return 0
-}
-
-func (m *machine) Done() <-chan struct{} { return m.done }

@@ -1,0 +1,59 @@
+[Unit]
+Description=Substrate control-plane cell
+Documentation=https://github.com/substrate-sh/substrate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The cell only speaks HTTP and Postgres. It needs no privilege at all.
+DynamicUser=yes
+# %d is the credentials directory. systemd reads the files as root and hands
+# this service a private copy, so /etc/substrate stays closed to other users.
+# For TLS add drop-in lines such as
+#   LoadCredential=tls.key:/etc/substrate/cell-tls.key
+# and point cell.tls_key at /run/credentials/substrate-cell.service/tls.key.
+LoadCredential=cell.yaml:/etc/substrate/cell.yaml
+# Made once with: substrate-cell generate-ca /etc/substrate
+LoadCredential=node-ca.crt:/etc/substrate/node-ca.crt
+LoadCredential=node-ca.key:/etc/substrate/node-ca.key
+ExecStart=/usr/local/bin/substrate-cell --config %d/cell.yaml
+EnvironmentFile=/etc/substrate/cell.env
+# For cell.backup_dir: /var/backups/substrate would not be writable.
+StateDirectory=substrate-cell
+StateDirectoryMode=0700
+UMask=0077
+
+Restart=always
+RestartSec=2s
+# Longer than api.shutdown_grace_secs, so requests in flight can finish.
+TimeoutStopSec=40
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# Refuse instead of killing the whole service.
+SystemCallErrorNumber=EPERM
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

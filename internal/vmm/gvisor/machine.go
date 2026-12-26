@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/substrate-sh/substrate/internal/metrics"
@@ -26,7 +26,6 @@ const (
 type machine struct {
 	id     string
 	cid    string
-	spec   vmm.Spec
 	drv    *Driver
 	bundle string
 
@@ -34,13 +33,28 @@ type machine struct {
 	// after a transport error; token authenticates it when it does.
 	ln    net.Listener
 	token string
+	// versions names the agent and the runsc it runs on.
+	versions versions
+	limits   limits
+	// pausing is set while a pause is under way. The guest is frozen then, and an
+	// agent that does not answer says nothing about the sandbox.
+	pausing atomic.Bool
 
 	// sess is REPLACED on reconnect, so every use goes through session().
 	sessMu sync.RWMutex
 	sess   *vmm.GuestSession
 
-	// sentryPID is read once from runsc's --pid-file at start. See VMMpid.
-	sentryPID int
+	// sentry is read once from runsc's --pid-file at start. See VMMpid.
+	sentry sentry
+
+	// teardownMu makes Kill, Cleanup and self-exit take turns, so a late
+	// teardown can never hit a sandbox already restarted under the same id.
+	teardownMu sync.Mutex
+	tornDown   bool
+
+	// lastActive (unix nanoseconds) and execs feed LastActivity.
+	lastActive atomic.Int64
+	execs      atomic.Int64
 
 	mu       sync.Mutex
 	killed   bool
@@ -67,14 +81,47 @@ func (m *machine) setSession(sess *vmm.GuestSession) {
 }
 
 func (m *machine) Caps() vmm.Caps {
-	return vmm.Caps{Tier: "kernel", Pause: false, Snapshot: false}
+	return vmm.Caps{Tier: "kernel", Pause: true, Snapshot: false}
 }
 
 func (m *machine) Exec(ctx context.Context, spec vmm.ExecSpec) (*vmm.ExecHandle, error) {
-	return m.session().Exec(ctx, spec)
+	h, err := m.session().Exec(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	m.touch()
+	m.execs.Add(1)
+	// Relay the exit so a running command counts as activity until it ends.
+	exit := h.ExitCh
+	relay := make(chan vmm.ExitInfo, 1)
+	h.ExitCh = relay
+	go func() {
+		ei := <-exit // the session always delivers exactly one
+		m.touch()
+		m.execs.Add(-1)
+		relay <- ei
+	}()
+	return h, nil
 }
 
-func (m *machine) Fs() *vmm.FsClient     { return m.session().Fs() }
+func (m *machine) Fs() *vmm.FsClient {
+	m.touch()
+	return m.session().Fs()
+}
+
+func (m *machine) touch() { m.lastActive.Store(time.Now().UnixNano()) }
+
+// LastActivity reports when the host last used this sandbox: now while any
+// exec runs, otherwise the last exec start, exec end or file operation. Guest
+// processes left running by a finished exec are not seen here; their CPU shows
+// in the cgroup and their traffic in the network counters.
+func (m *machine) LastActivity() time.Time {
+	if m.execs.Load() > 0 {
+		return time.Now()
+	}
+	return time.Unix(0, m.lastActive.Load())
+}
+
 func (m *machine) Ports() []vmm.PortInfo { p, _ := m.session().WaitPorts(0); return p }
 
 func (m *machine) Reseed(ctx context.Context, vmgenid string) (vmm.ReseedAck, error) {
@@ -89,21 +136,12 @@ func (m *machine) Metrics(ctx context.Context) (*vmm.GuestMetrics, error) {
 	return gm, nil
 }
 
-// Pause is unsupported on this tier for now. runsc has checkpoint/restore, so
-// this is future work rather than a wall -- but reporting a capability the
-// reconciler would then call is worse than reporting the truth, because
-// idle-pause would fail on every sandbox on the node. Caps().Pause is false, so
-// the supervisor never gets here.
-func (m *machine) Pause(ctx context.Context, destDir string) (string, error) {
-	return "", vmm.ErrUnsupported
-}
-
 // Shutdown asks the guest to stop, then kills. The sandbox is a real kernel
 // boundary, so a graceful stop is worth attempting.
 func (m *machine) Shutdown(ctx context.Context) error {
 	killCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, _ = m.drv.runsc(killCtx, "kill", "-all", m.cid, "TERM")
+	_, _ = m.drv.runscOn(killCtx, m.cid, "kill", "-all", m.cid, "TERM")
 	select {
 	case <-m.done:
 		return nil
@@ -112,39 +150,54 @@ func (m *machine) Shutdown(ctx context.Context) error {
 	return m.Kill()
 }
 
+// Kill stops the sandbox, whose disk stays. On error it may still be running, so Done stays
+// open and the machine stays tracked; calling Kill or Cleanup again retries.
 func (m *machine) Kill() error {
+	if m.markKilled() {
+		metrics.IncSandboxStop(tierName, "killed")
+	}
+	if err := m.teardown(context.Background()); err != nil {
+		metrics.IncDriverError(tierName, "kill")
+		m.drv.cfg.Warn("gvisor kill failed", "sandbox", m.id, "err", err.Error())
+		return err
+	}
+	m.markDone()
+	return nil
+}
+
+// markKilled records that the host is stopping the sandbox, and reports whether
+// that is news.
+func (m *machine) markKilled() (first bool) {
 	m.mu.Lock()
-	if m.killed {
-		m.mu.Unlock()
+	defer m.mu.Unlock()
+	first = !m.killed
+	m.killed = true
+	return first
+}
+
+func (m *machine) isKilled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.killed
+}
+
+// teardown removes the container, the mounts and the socket directory, and keeps
+// the disk. It must finish
+// before markDone: once Done closes the reconciler may start a new sandbox with
+// this id, and closing a unix listener unlinks its path, so a late Close would
+// delete the new sandbox's socket.
+func (m *machine) teardown(ctx context.Context) error {
+	m.teardownMu.Lock()
+	defer m.teardownMu.Unlock()
+	if m.tornDown {
 		return nil
 	}
-	m.killed = true
-	m.mu.Unlock()
-
-	if m.ln != nil {
-		m.ln.Close() // stop accepting reconnects; this teardown is final
-	}
+	m.ln.Close() // stop accepting reconnects; this teardown is final
 	m.session().Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	// -all: kill every process in the sandbox, not just its init.
-	//
-	// "already gone" is the COMMON case, not an error: the agent is the
-	// sandbox's init and it exits when we close the session above, which stops
-	// the container before this runs. Logging that as a failure would train
-	// operators to ignore this line, and then a real kill failure would go
-	// unnoticed.
-	metrics.IncSandboxStop(tierName, "killed")
-	if _, err := m.drv.runsc(ctx, "kill", "-all", m.cid, "KILL"); err != nil && !alreadyGone(err) {
-		metrics.IncDriverError(tierName, "kill")
-		m.drv.cfg.Log("gvisor kill failed", "sandbox", m.id, "err", err.Error())
+	if err := m.drv.halt(ctx, m.id); err != nil {
+		return err
 	}
-	if _, err := m.drv.runsc(ctx, "delete", "-force", m.cid); err != nil && !alreadyGone(err) {
-		m.drv.cfg.Log("gvisor delete failed", "sandbox", m.id, "err", err.Error())
-	}
-	// The tracker started by Driver.track removes the registry entry when Done
-	// closes, so every death path is covered, not just this one.
-	m.markDone()
+	m.tornDown = true
 	return nil
 }
 
@@ -194,10 +247,7 @@ func (m *machine) supervise() {
 		case <-m.session().Done():
 		}
 
-		m.mu.Lock()
-		killed := m.killed
-		m.mu.Unlock()
-		if killed {
+		if m.isKilled() {
 			return
 		}
 
@@ -208,19 +258,21 @@ func (m *machine) supervise() {
 			metrics.IncAgentReconnect(tierName)
 			continue
 		}
-		m.drv.cfg.Log("guest agent did not come back", "sandbox", m.id, "err", err.Error())
+		if m.isKilled() {
+			return // Kill closed the listener under us and owns the teardown
+		}
+		m.drv.cfg.Warn("guest agent did not come back", "sandbox", m.id, "err", err.Error())
 		break
 	}
 	m.drv.cfg.Log("gvisor sandbox exited", "sandbox", m.id)
 	metrics.IncSandboxStop(tierName, "exited")
 
 	// Reclaim the container record. Leaving it behind made the sandbox
-	// permanently unstartable: `runsc run` refuses an id that already exists,
-	// so every reconcile retry failed and its failure path deleted the bundle.
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if _, err := m.drv.runsc(ctx, "delete", "-force", m.cid); err != nil && !alreadyGone(err) {
-		m.drv.cfg.Log("could not reclaim stopped container", "sandbox", m.id, "err", err.Error())
+	// permanently unstartable: `runsc run` refuses an id that already exists.
+	// On failure Done still closes -- the sandbox is no longer usable -- and the
+	// next Create retries the removal and refuses to start until it succeeds.
+	if err := m.teardown(context.Background()); err != nil {
+		m.drv.cfg.Warn("could not reclaim stopped sandbox", "sandbox", m.id, "err", err.Error())
 	}
 	m.markDone()
 }
@@ -229,79 +281,85 @@ func (m *machine) supervise() {
 // proves it is still OUR agent before handing it the sandbox.
 //
 // The window is bounded: a live sandbox's agent reconnects immediately (its
-// dial loop is already running), so anything longer than this means the sandbox
-// is gone and the machine should be torn down. Waiting forever would pin a dead
-// sandbox's registry entry, its listener and its goroutine.
+// dial loop is already running), so an agent that stays away while runsc says
+// the sandbox runs is stuck, and the machine is torn down. But a node too
+// loaded to answer is not evidence of anything: teardown ends everything the
+// tenant runs, so it needs a definite answer. While the sentry process is alive and
+// runsc gives none, the wait goes on. That ends by itself, because an agent
+// that cannot reach us exits after its own window, 10 minutes, and takes the sentry
+// with it.
 func (m *machine) reaccept() (*vmm.GuestSession, error) {
-	if m.ln == nil {
-		return nil, fmt.Errorf("no listener")
-	}
-	deadline := time.Now().Add(reacceptWindow)
-	for time.Now().Before(deadline) {
-		// IS THE SANDBOX EVEN ALIVE? Ask before waiting.
-		//
-		// Without this the window became the death-detection latency: a
-		// sandbox that genuinely stopped stayed "live" in the registry for the
-		// whole reconnect window, so Done() fired ~45s late, the reconciler
-		// could not converge, and an operator saw a hung sandbox. Caught by
-		// three existing tests timing out at 30s -- the reconnect fix had
-		// quietly traded one defect for another.
-		//
-		// This forks `runsc state`, which an earlier pass removed from the
-		// per-tick path for good reason. It is fine HERE: this runs once per
-		// session-drop event, not once per sandbox per tick, so the cost is
-		// O(1) per drop rather than O(live sandboxes) per second.
-		if !m.containerRunning() {
-			return nil, fmt.Errorf("sandbox is gone")
-		}
-		// Short accept slices, so a sandbox that dies WHILE we wait is noticed
-		// within one slice rather than at the end of the window.
-		wait := reacceptPoll
-		if left := time.Until(deadline); left < wait {
-			wait = left
-		}
+	deadline := time.Now().Add(m.drv.reacceptWindow)
+	// Listen BEFORE asking about liveness: a healthy agent redials within
+	// 20ms, and then nothing needs asking. The first slice is short so a dead
+	// sandbox is still noticed quickly.
+	wait := min(250*time.Millisecond, m.drv.reacceptPoll)
+	for {
 		sess, err := acceptSession(m.ln, wait)
-		if err != nil {
-			if isTimeout(err) {
-				continue // nobody yet; loop re-checks liveness
+		wait = m.drv.reacceptPoll
+		switch {
+		case err == nil:
+			if _, aerr := authenticate(sess, m.token, 10*time.Second); aerr == nil {
+				return sess, nil
 			}
+			// NOT fatal: the socket is inside the sandbox, so a rejected
+			// connection is most likely guest code trying to impersonate the
+			// agent. Drop it and keep waiting for the real one -- letting a
+			// forged connection end the wait would turn impersonation into a
+			// reliable way to kill the sandbox.
+			sess.Close()
+			metrics.IncDriverError(tierName, "agent_auth_failed")
+			m.drv.cfg.Warn("rejected an unauthenticated agent connection", "sandbox", m.id)
+		case !isTimeout(err):
 			return nil, err
 		}
-		hello, aerr := authenticate(sess, m.token, 10*time.Second)
-		if aerr == nil {
-			_ = hello
-			return sess, nil
+
+		if m.liveness() == gone {
+			return nil, errors.New("sandbox is gone")
 		}
-		// NOT fatal: the socket is inside the sandbox, so a rejected
-		// connection is most likely guest code trying to impersonate the
-		// agent. Drop it and keep waiting for the real one -- letting a
-		// forged connection end the wait would turn impersonation into a
-		// reliable way to kill your own sandbox on someone else's schedule.
-		sess.Close()
-		metrics.IncDriverError(tierName, "agent_auth_failed")
-		m.drv.cfg.Log("rejected an unauthenticated agent connection", "sandbox", m.id)
+		if m.pausing.Load() {
+			deadline = time.Now().Add(m.drv.reacceptWindow)
+		}
+		if time.Now().Before(deadline) {
+			continue
+		}
+		switch m.runscLiveness() {
+		case gone:
+			return nil, errors.New("sandbox is gone")
+		case unknown:
+			if m.sentry.liveness() == running {
+				m.drv.cfg.Warn("runsc cannot report on a sandbox whose agent is away; still waiting", "sandbox", m.id)
+				deadline = time.Now().Add(m.drv.reacceptWindow)
+				continue
+			}
+		}
+		return nil, fmt.Errorf("agent did not reconnect within %s", m.drv.reacceptWindow)
 	}
-	return nil, fmt.Errorf("agent did not reconnect within %s", reacceptWindow)
 }
 
-// reacceptWindow must be comfortably shorter than the agent's own give-up
-// window, so the host is still listening while the agent is still dialling.
-// reacceptPoll bounds how long a DEAD sandbox can look alive.
-const (
-	reacceptWindow = 45 * time.Second
-	reacceptPoll   = 2 * time.Second
-)
+// liveness asks the kernel about the sentry first, which is free, and forks
+// runsc only when that is inconclusive.
+func (m *machine) liveness() liveness {
+	if l := m.sentry.liveness(); l != unknown {
+		return l
+	}
+	return m.runscLiveness()
+}
 
-// containerRunning reports whether the sandbox still exists as far as runsc is
-// concerned.
-func (m *machine) containerRunning() bool {
+// runscLiveness only says gone when runsc says so. A timeout or any other
+// failure to run it says nothing about the sandbox.
+func (m *machine) runscLiveness() liveness {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	st, err := m.drv.state(ctx, m.cid)
-	if err != nil {
-		return false
+	switch {
+	case err != nil && alreadyGone(err), strings.EqualFold(st.Status, "stopped"):
+		return gone
+	case err != nil, st.Pid <= 0:
+		return unknown
+	default:
+		return running
 	}
-	return st.Pid > 0 && !strings.EqualFold(st.Status, "stopped")
 }
 
 // isTimeout reports whether an accept failed because nothing arrived in time,
@@ -328,7 +386,7 @@ func isTimeout(err error) bool {
 // is a fresh Create with a fresh machine), so there was never anything to poll.
 // runsc writes it to --pid-file at start and it is read once, there.
 func (m *machine) VMMpid() (int, bool) {
-	if m.sentryPID <= 0 {
+	if m.sentry.pid <= 0 {
 		return 0, false
 	}
 	// A dead sandbox's pid may already have been recycled by the host; a
@@ -338,7 +396,18 @@ func (m *machine) VMMpid() (int, bool) {
 		return 0, false
 	default:
 	}
-	return m.sentryPID, true
+	return m.sentry.pid, true
 }
 
-var _ = os.Getenv
+// CgroupPath returns the host directory of the sandbox's cgroup, for metering.
+// Prefer it to VMMpid: on the systrap platform guest code runs in processes
+// other than the sentry, and only the cgroup (cpu.stat, memory.current) counts
+// all of them. Not ok once the sandbox is dead.
+func (m *machine) CgroupPath() (string, bool) {
+	select {
+	case <-m.done:
+		return "", false
+	default:
+		return m.drv.cg.leaf(m.id), true
+	}
+}

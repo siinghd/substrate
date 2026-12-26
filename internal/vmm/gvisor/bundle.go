@@ -2,8 +2,13 @@ package gvisor
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/substrate-sh/substrate/internal/vmm"
 )
@@ -13,12 +18,24 @@ import (
 // the node's memory through sentry task overhead.
 const maxProcs = 512
 
-// writeOCIConfig emits the runtime spec for one sandbox.
+const guestHostname = "sandbox"
+
+// writeBundle emits the runtime spec and the generated network files.
 //
 // Written by hand rather than shelled out to `runsc spec` so the security
-// posture is explicit and reviewable in one place: no host mounts beyond the
-// single socket directory, no ambient capabilities, no privileged devices.
-func writeOCIConfig(bundle, sockDir, shimBin, rootfsPath string, spec vmm.Spec) error {
+// posture is explicit and reviewable in one place: no writable host mounts
+// beyond the single socket directory, no ambient capabilities, no privileged
+// devices.
+func (d *Driver) writeBundle(bundle, sockDir, rootfsPath, agentBin string, spec vmm.Spec, lim limits, swap bool) error {
+	netMounts, err := writeNetFiles(bundle, d.cfg.DNS, spec.Net)
+	if err != nil {
+		return err
+	}
+	memory := map[string]any{"limit": lim.memoryBytes}
+	if swap {
+		// OCI's "swap" is memory plus swap, so equal values mean no swap.
+		memory["swap"] = lim.memoryBytes
+	}
 	// netnsPath, when set, makes the sandbox JOIN an existing namespace that
 	// already has an addressed veth in it, instead of getting a fresh empty
 	// one. That is how this tier gets a network at all: runsc attaches its
@@ -27,15 +44,6 @@ func writeOCIConfig(bundle, sockDir, shimBin, rootfsPath string, spec vmm.Spec) 
 	if spec.Net != nil {
 		netnsPath = spec.Net.NSPath
 	}
-	mem := spec.Template.MemMiB
-	if mem <= 0 {
-		mem = 512
-	}
-	vcpus := spec.Template.VCPUs
-	if vcpus <= 0 {
-		vcpus = 1
-	}
-
 	env := []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=/root",
@@ -81,13 +89,11 @@ func writeOCIConfig(bundle, sockDir, shimBin, rootfsPath string, spec vmm.Spec) 
 			},
 			"noNewPrivileges": true,
 		},
-		// An ABSOLUTE path to a SHARED, node-prepared template, not a
-		// per-sandbox copy. Every sandbox using this template names the same
-		// directory; runsc stacks a private, size-capped overlay on top of it
-		// (see Create), so writes never reach it. See prepareTemplate.
+		// The sandbox's own mount: the shared template with the sandbox's
+		// size-capped disk on top. See diskStore.
 		"root":     map[string]any{"path": rootfsPath, "readonly": false},
-		"hostname": "sandbox",
-		"mounts": []any{
+		"hostname": guestHostname,
+		"mounts": append([]any{
 			map[string]any{"destination": "/proc", "type": "proc", "source": "proc"},
 			map[string]any{
 				"destination": "/dev", "type": "tmpfs", "source": "tmpfs",
@@ -106,7 +112,7 @@ func writeOCIConfig(bundle, sockDir, shimBin, rootfsPath string, spec vmm.Spec) 
 				"options": []string{"nosuid", "noexec", "nodev", "ro"},
 			},
 			// The ONLY host path the sandbox can WRITE to: the directory
-			// holding its own agent socket.
+			// holding its own agent socket, a tiny tmpfs. See sockdir.go.
 			map[string]any{
 				"destination": sockDirGuest, "type": "bind",
 				"source":  sockDir,
@@ -122,17 +128,24 @@ func writeOCIConfig(bundle, sockDir, shimBin, rootfsPath string, spec vmm.Spec) 
 			// nothing is copied per sandbox.
 			map[string]any{
 				"destination": "/" + shimInGuest, "type": "bind",
-				"source":  shimBin,
+				"source":  agentBin,
 				"options": []string{"bind", "ro"},
 			},
-		},
+		}, netMounts...),
 		"linux": map[string]any{
+			// Without a path runsc puts the sandbox at the cgroup root, beside
+			// system.slice and outside the aggregate cap.
+			"cgroupsPath": d.cg.specPath(spec.ID),
 			"resources": map[string]any{
-				"memory": map[string]any{"limit": int64(mem) * 1024 * 1024},
-				"cpu":    map[string]any{"shares": uint64(vcpus) * 1024},
+				"memory": memory,
+				// shares is only a weight: on an idle node a 1-vCPU sandbox
+				// could use every core. The quota is what vcpus means.
+				"cpu": map[string]any{
+					"shares": lim.cpuShares, "quota": lim.cpuQuotaUS, "period": cpuPeriodUS,
+				},
 				// Belt and braces with RLIMIT_NPROC above: the rlimit is
 				// enforced by the sentry per-user, the pids cgroup by the host.
-				"pids": map[string]any{"limit": int64(maxProcs)},
+				"pids": map[string]any{"limit": lim.pids},
 			},
 			"namespaces": []any{
 				map[string]any{"type": "pid"},
@@ -155,4 +168,52 @@ func writeOCIConfig(bundle, sockDir, shimBin, rootfsPath string, spec vmm.Spec) 
 		return err
 	}
 	return os.WriteFile(filepath.Join(bundle, "config.json"), blob, 0o644)
+}
+
+// writeNetFiles generates /etc/hosts and, when resolvers are configured,
+// /etc/resolv.conf, and returns their read-only mounts. A template cannot know
+// either: resolvers belong to the node and the address to the sandbox.
+func writeNetFiles(bundle string, dns []string, net *vmm.NetInfo) ([]any, error) {
+	files := map[string]string{"hosts": hostsFile(net)}
+	if len(dns) > 0 {
+		content, err := resolvConf(dns)
+		if err != nil {
+			return nil, err
+		}
+		files["resolv.conf"] = content
+	}
+	var mounts []any
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		path := filepath.Join(bundle, name)
+		if err := os.WriteFile(path, []byte(files[name]), 0o644); err != nil {
+			return nil, err
+		}
+		mounts = append(mounts, map[string]any{
+			"destination": "/etc/" + name, "type": "bind", "source": path,
+			"options": []string{"bind", "ro", "nosuid", "nodev", "noexec"},
+		})
+	}
+	return mounts, nil
+}
+
+func resolvConf(dns []string) (string, error) {
+	var b strings.Builder
+	for _, s := range dns {
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			return "", fmt.Errorf("invalid DNS server: %w", err)
+		}
+		fmt.Fprintf(&b, "nameserver %s\n", addr)
+	}
+	return b.String(), nil
+}
+
+func hostsFile(net *vmm.NetInfo) string {
+	self := "127.0.1.1" // the usual stand-in for a host with no address
+	if net != nil {
+		if addr, err := netip.ParseAddr(net.GuestIP); err == nil {
+			self = addr.String()
+		}
+	}
+	return "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n" + self + " " + guestHostname + "\n"
 }

@@ -7,7 +7,10 @@ import (
 )
 
 func TestMetricSnapshotsRoundtripAndPrune(t *testing.T) {
-	s := testStore(t)
+	eachDialect(t, testMetricSnapshotsRoundtripAndPrune)
+}
+
+func testMetricSnapshotsRoundtripAndPrune(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now()
 

@@ -125,7 +125,7 @@ func TestOriginContentIsVerified(t *testing.T) {
 		t.Fatal(err)
 	}
 	const bogus = "0000000000000000000000000000000000000000000000000000000000000000"
-	if _, err := s.getChunk(context.Background(), bogus, 0); err == nil {
+	if _, err := s.getChunk(context.Background(), ChunkRef{Hash: bogus, Len: 27}); err == nil {
 		t.Fatal("origin content that does not match its content address was adopted")
 	}
 	if _, err := os.Stat(chunkPath(dir, bogus)); err == nil {

@@ -1,6 +1,42 @@
 package proto
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
+
+// Version is the SGP protocol version this build speaks, in both directions.
+const Version = 1
+
+// Features an agent advertises in Hello. The host uses newer behaviour only
+// when the agent names it, because an agent frozen in a snapshot can be older
+// than the node that restores it.
+const (
+	// FeatureStdinClose: a FIN on an exec stream is plain end of input, and
+	// signals sent after it still arrive. Older guestd builds killed the exec.
+	FeatureStdinClose = "stdin_close"
+	// FeatureStdinFlow: the agent reports how much stdin the process has read,
+	// so the host can refuse input instead of overrunning the agent.
+	FeatureStdinFlow = "stdin_flow"
+	// FeatureTimeSync: the agent handles TIME_SYNC and Reseed.HostUnixNanos.
+	FeatureTimeSync = "timesync"
+	// FeatureReseedEntropy: the agent reseeds its kernel RNG from
+	// Reseed.Entropy. Only an agent that owns its kernel advertises it.
+	FeatureReseedEntropy = "reseed_entropy"
+)
+
+// StdinWindow is how much stdin an exec may have accepted but not yet passed to
+// the process. It bounds the agent's memory and is what keeps a process that
+// never reads from blocking the connection.
+const StdinWindow = 1 << 20
+
+// TagStdin, TagStdout and TagStderr are byte 0 of every binary EXEC_DATA
+// payload. The agents' own spawn errors use TagStderr.
+const (
+	TagStdin  byte = 0
+	TagStdout byte = 1
+	TagStderr byte = 2
+)
 
 type Hello struct {
 	Proto    int      `json:"proto"`
@@ -20,6 +56,11 @@ type Hello struct {
 	Token string `json:"token,omitempty"`
 }
 
+// Has reports whether the agent advertised feature.
+func (h *Hello) Has(feature string) bool {
+	return h != nil && slices.Contains(h.Features, feature)
+}
+
 type ExecRequest struct {
 	ExecID string            `json:"exec_id"`
 	Argv   []string          `json:"argv"`
@@ -31,10 +72,16 @@ type ExecRequest struct {
 	User   string            `json:"user,omitempty"`
 }
 
+// ExecDataMeta is the payload of a non-binary EXEC_DATA frame, agent to host.
+// FD "out" or "err" with EOF announces the end of that output. FD "in" reports
+// on stdin: Bytes is the total consumed so far, Error means the process no
+// longer accepts input.
 type ExecDataMeta struct {
 	ExecID string `json:"exec_id"`
 	FD     string `json:"fd"`
 	EOF    bool   `json:"eof,omitempty"`
+	Bytes  int64  `json:"bytes,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 type ExecExit struct {
@@ -58,6 +105,8 @@ type FsRequest struct {
 	Op     string `json:"op"`
 	Path   string `json:"path"`
 	Offset int64  `json:"offset,omitempty"`
+	// Length is the byte limit of a read, or the exact payload size of a write
+	// (0 when unknown); the agent refuses a write that does not match it.
 	Length int64  `json:"length,omitempty"`
 	Mode   uint32 `json:"mode,omitempty"`
 	Append bool   `json:"append,omitempty"`
@@ -95,11 +144,26 @@ type GuestMetrics struct {
 
 type Reseed struct {
 	VMGenID string `json:"vmgenid"`
+	// Entropy is fresh host randomness, hex encoded. The guest's own RNG was
+	// frozen in the snapshot, so it cannot be the source of a new identity.
+	Entropy string `json:"entropy,omitempty"`
+	// HostUnixNanos is the host's wall clock: a guest paused for days wakes with
+	// the time at which it was paused.
+	HostUnixNanos int64 `json:"host_unix_nanos,omitempty"`
 }
 
 type ReseedAck struct {
 	MachineID      string `json:"machine_id"`
 	SSHFingerprint string `json:"ssh_fingerprint"`
+	// Error is set when any part of the reseed failed. The guest may then still
+	// carry the identity of the snapshot and must not be put into service.
+	Error string `json:"error,omitempty"`
+}
+
+// TimeSync is sent after every HELLO; the agent steps its clock if it is off by
+// more than a second. There is no reply beyond the stream's FIN.
+type TimeSync struct {
+	HostUnixNanos int64 `json:"host_unix_nanos"`
 }
 
 func Encode(v any) []byte {

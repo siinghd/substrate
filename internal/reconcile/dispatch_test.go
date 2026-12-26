@@ -16,6 +16,8 @@ import (
 // specific sandbox until released — standing in for a hung VMM.
 type slowDriver struct {
 	delay time.Duration
+	// gate, if set, holds every Create until it is closed.
+	gate chan struct{}
 
 	stuckID string
 	release chan struct{}
@@ -47,6 +49,9 @@ func (d *slowDriver) Create(ctx context.Context, spec vmm.Spec) (vmm.Machine, er
 	}
 	defer atomic.AddInt64(&d.inFlight, -1)
 
+	if d.gate != nil {
+		<-d.gate
+	}
 	if spec.ID == d.stuckID {
 		select {
 		case <-d.release:
@@ -96,63 +101,47 @@ func dispatchSetup(t *testing.T, drv vmm.Driver, n int) (*Supervisor, store.Stor
 // After a node restart with 2,000 sandboxes that is ~10 minutes of strictly
 // serial work, and nothing else in the loop — TTLs, destroys, idle pauses —
 // runs until it finishes.
+//
+// No create can finish here until the test lets it, so both properties are
+// observed directly. This used to compare wall-clock times, which on a loaded
+// machine failed on correct code in half of all runs with -race.
 func TestTickDispatchesInsteadOfSerializing(t *testing.T) {
-	const n = 64
-	const delay = 20 * time.Millisecond
-	serial := time.Duration(n) * delay
-
-	drv := &slowDriver{delay: delay, release: make(chan struct{})}
+	const n, workers = 64, 16
+	drv := &slowDriver{gate: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sup, _ := dispatchSetup(t, drv, n)
-	sup.StartWorkers(ctx, 16)
+	sup.StartWorkers(ctx, workers)
 
-	start := time.Now()
-	sup.Tick(ctx)
-	dispatchTook := time.Since(start)
-
-	// Tick itself must be dispatch-only: no blocking VMM work in the loop.
-	if dispatchTook > delay*4 {
-		t.Fatalf("Tick took %v dispatching %d sandboxes; it is still doing blocking work inline (one create is %v)",
-			dispatchTook, n, delay)
+	ticked := make(chan struct{})
+	go func() { sup.Tick(ctx); close(ticked) }()
+	select {
+	case <-ticked:
+	case <-time.After(30 * time.Second):
+		close(drv.gate)
+		t.Fatal("Tick did not return while creates were blocked: it is still doing blocking work inline")
 	}
 
-	if !sup.DrainForTest(serial) {
-		t.Fatalf("convergence did not drain within the old serial cost (%v)", serial)
+	// Every worker must be inside a create at the same time; serial execution
+	// would never get past one.
+	deadline := time.Now().Add(30 * time.Second)
+	for atomic.LoadInt64(&drv.inFlight) < workers && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
 	}
-	total := time.Since(start)
+	got := atomic.LoadInt64(&drv.inFlight)
+	close(drv.gate)
+	if got != workers {
+		t.Fatalf("%d creates at once with %d workers: the pool is not parallelising", got, workers)
+	}
+	if !sup.DrainForTest(60 * time.Second) {
+		t.Fatal("convergence did not drain")
+	}
 	if got := sup.LiveCount(); got != n {
 		t.Fatalf("converged %d of %d sandboxes", got, n)
 	}
-	// PARALLELISM IS ASSERTED BY OBSERVED CONCURRENCY, NOT BY WALL CLOCK.
-	//
-	// This used to be `total > serial/2 -> fail`. On a loaded box -- the whole
-	// -race suite running in parallel, which is exactly when it matters -- 16
-	// goroutines sleeping 20ms are not scheduled promptly, so the assertion
-	// measured the machine and failed on correct code. A test that cries wolf
-	// under load is worse than no test: it is the thing that answers "did I
-	// regress?", and it answered wrong.
-	//
-	// Peak simultaneous Creates is the property itself, and it is immune to
-	// how many cores the test got. Serial execution pins it at exactly 1.
-	//
-	// Threshold measured, not guessed: 16/16 without -race, 8-11 across eight
-	// runs WITH -race (the detector's scheduling overhead lowers it, and part
-	// of the path serializes on the store). 4 is decisively parallel and sits
-	// well clear of that floor -- an 8 would sit on it, which is how the
-	// previous version of this assertion managed to be flaky too.
-	const minConcurrent = 4
-	if peak := drv.peakConcurrency(); peak < minConcurrent {
-		t.Fatalf("peak concurrent creates was %d with 16 workers over %d sandboxes: the pool is not parallelising (serial would be 1)",
-			peak, n)
+	if peak := drv.peakConcurrency(); peak != workers {
+		t.Fatalf("peak concurrency %d, want exactly the pool size %d", peak, workers)
 	}
-	// Wall clock stays as a loose backstop only: it must beat serial, but is
-	// given the full serial budget rather than half of it.
-	if total > serial {
-		t.Fatalf("convergence took %v, worse than the serial cost %v", total, serial)
-	}
-	t.Logf("converged %d sandboxes in %v (serial cost would be %v), peak concurrency %d",
-		n, total, serial, drv.peakConcurrency())
 }
 
 // TestStuckSandboxDoesNotStallOthers: with convergence inline, a single VMM

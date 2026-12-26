@@ -1,0 +1,27 @@
+# The control-plane cell. Build from the repository root:
+#   docker build -f deploy/docker/Dockerfile.cell --build-arg VERSION=v1.2.3 .
+#
+# noded has no production image: it needs the host's namespaces, nftables and
+# KVM, so install it on the machine itself (docs/INSTALL.md).
+FROM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+ARG VERSION=dev COMMIT= DATE=
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w \
+      -X github.com/substrate-sh/substrate/internal/version.Version=$VERSION \
+      -X github.com/substrate-sh/substrate/internal/version.Commit=$COMMIT \
+      -X github.com/substrate-sh/substrate/internal/version.Date=$DATE" \
+      -o /out/substrate-cell ./cmd/cell
+
+# There is no pg_dump in here, so set cell.backup_enabled: false and back the
+# database up where it runs.
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /out/substrate-cell /usr/local/bin/substrate-cell
+COPY LICENSE /LICENSE
+USER nonroot
+EXPOSE 8090
+ENTRYPOINT ["/usr/local/bin/substrate-cell"]
+CMD ["--config", "/etc/substrate/cell.yaml"]

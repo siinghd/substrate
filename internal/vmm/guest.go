@@ -2,7 +2,10 @@ package vmm
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -117,15 +120,23 @@ func (g *GuestSession) serve() {
 		}
 		f, err := st.Recv()
 		if err != nil {
+			st.Close()
 			continue
 		}
 		switch f.Op {
 		case proto.OpHello:
 			if h, err := proto.Decode[proto.Hello](f.Payload); err == nil {
-				g.mu.Lock()
-				g.hello = &h
-				g.mu.Unlock()
-				g.helloOnce.Do(func() { close(g.helloCh) })
+				// Only the first HELLO counts: callers check it once, so a
+				// later one must not be able to change what was checked.
+				g.helloOnce.Do(func() {
+					g.mu.Lock()
+					g.hello = &h
+					g.mu.Unlock()
+					close(g.helloCh)
+					if h.Has(proto.FeatureTimeSync) {
+						go g.syncClock()
+					}
+				})
 			}
 		case proto.OpPorts:
 			if p, err := proto.Decode[proto.PortsAnnounce](f.Payload); err == nil {
@@ -172,29 +183,73 @@ func (g *GuestSession) Ping(timeout time.Duration) error {
 	return fmt.Errorf("unexpected op %d", f.Op)
 }
 
-// Hello waits for the guest handshake.
-func (g *GuestSession) Hello(timeout time.Duration) (*proto.Hello, error) {
-	select {
-	case <-g.helloCh:
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("guest handshake timeout")
+// syncClock corrects the guest's clock on every new connection. A guest whose
+// host slept, or that was paused without a reseed, otherwise keeps the old time
+// and fails TLS validation. Best effort: the agent logs a failure.
+func (g *GuestSession) syncClock() {
+	st, err := g.mux.Open(proto.OpTimeSync, proto.Encode(proto.TimeSync{HostUnixNanos: time.Now().UnixNano()}))
+	if err == nil {
+		st.Close()
 	}
+}
+
+var (
+	// ErrUnsupportedProto means the agent speaks a protocol version this build
+	// does not, for example an old agent frozen in a snapshot.
+	ErrUnsupportedProto = errors.New("vmm: guest agent speaks an unsupported protocol version")
+	// ErrSessionClosed means the connection to the agent ended.
+	ErrSessionClosed = errors.New("vmm: guest connection closed")
+)
+
+// Hello waits for the guest handshake and checks that the agent speaks our
+// protocol version. A session whose handshake failed is useless, so it is
+// closed here: callers that gave up on the machine used to leave its goroutines
+// and socket open.
+func (g *GuestSession) Hello(timeout time.Duration) (*proto.Hello, error) {
+	if err := g.await(g.helloCh, timeout); err != nil {
+		g.Close()
+		return nil, fmt.Errorf("guest handshake: %w", err)
+	}
+	h := g.peer()
+	if h.Proto != proto.Version {
+		g.Close()
+		return nil, fmt.Errorf("%w: agent %q %q speaks %d, want %d",
+			ErrUnsupportedProto, h.Agent, h.Version, h.Proto, proto.Version)
+	}
+	return h, nil
+}
+
+// peer returns the agent's HELLO, or nil if none has arrived.
+func (g *GuestSession) peer() *proto.Hello {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return g.hello, nil
+	return g.hello
+}
+
+// await waits for a latch. A latch that is already closed wins over a dead
+// connection or an expired timeout: the fact it announces still holds.
+func (g *GuestSession) await(latch <-chan struct{}, timeout time.Duration) error {
+	select {
+	case <-latch:
+		return nil
+	default:
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-latch:
+		return nil
+	case <-g.mux.Done():
+		return ErrSessionClosed
+	case <-t.C:
+		return errors.New("timeout")
+	}
 }
 
 // WaitPorts waits for the first ports announcement after boot/restore.
 func (g *GuestSession) WaitPorts(timeout time.Duration) ([]PortInfo, error) {
-	select {
-	case <-g.firstPort:
-	case <-time.After(timeout):
-		g.mu.RLock()
-		defer g.mu.RUnlock()
-		if g.ports != nil {
-			return g.ports, nil
-		}
-		return nil, fmt.Errorf("no ports announcement")
+	if err := g.await(g.firstPort, timeout); err != nil {
+		return nil, fmt.Errorf("no ports announcement: %w", err)
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
@@ -202,21 +257,13 @@ func (g *GuestSession) WaitPorts(timeout time.Duration) ([]PortInfo, error) {
 }
 
 func frameWithTimeout(st *proto.Stream, timeout time.Duration) (proto.Frame, error) {
-	type res struct {
-		f   proto.Frame
-		err error
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	f, err := st.RecvContext(ctx)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return proto.Frame{}, errors.New("frame timeout")
 	}
-	ch := make(chan res, 1)
-	go func() {
-		f, err := st.Recv()
-		ch <- res{f, err}
-	}()
-	select {
-	case r := <-ch:
-		return r.f, r.err
-	case <-time.After(timeout):
-		return proto.Frame{}, fmt.Errorf("frame timeout")
-	}
+	return f, err
 }
 
 // debugSSE is read once at init. It used to be an os.Getenv on EVERY exec
@@ -289,22 +336,22 @@ func (g *GuestSession) Exec(ctx context.Context, spec ExecSpec) (*ExecHandle, er
 			// send KILL to an exec that has already exited.
 		}
 	}()
-	h.stdinFn = func(b []byte) error {
-		if b == nil {
-			return st.CloseWrite()
-		}
-		frame := make([]byte, len(b)+1)
-		frame[0] = 0
-		copy(frame[1:], b)
-		return st.SendBinary(proto.OpExecData, frame)
+	agent := g.peer()
+	stdin := &stdinWriter{
+		st:       st,
+		canClose: agent.Has(proto.FeatureStdinClose),
+		flow:     agent.Has(proto.FeatureStdinFlow),
 	}
+	h.stdinFn = stdin.write
 
 	go func() {
 		defer func() {
 			close(execDone)
-			// Every return path must produce an exit. The bp.Write branch
-			// below used to return without one, leaving ExecHandle.Wait
-			// blocked forever on a channel nobody would ever send to.
+			// Closing is a wire event: the agent keeps its side of the stream
+			// until our FIN arrives.
+			st.Close()
+			// Every return path must produce an exit, or ExecHandle.Wait would
+			// block forever on a channel nobody sends to.
 			exitOnce.Do(func() { exitCh <- ExitInfo{Code: -1, Killed: true} })
 		}()
 		for {
@@ -313,15 +360,24 @@ func (g *GuestSession) Exec(ctx context.Context, spec ExecSpec) (*ExecHandle, er
 				fmt.Fprintf(os.Stderr, "HOST-EXEC frame exec=%s op=%d fin=%v len=%d err=%v\n", execID, f.Op, f.Flags&proto.FlagFin != 0, len(f.Payload), err)
 			}
 			if err != nil {
+				// The stream ended without an exit. If the connection is still
+				// up the process may be running with nobody tracking it, so it
+				// is killed over a stream of its own; this one is gone.
+				g.killExec(execID)
 				fail(-1)
 				return
 			}
 			switch {
 			case f.Op == proto.OpExecData && f.Flags&proto.FlagBinary != 0:
 				if len(f.Payload) > 0 {
-					if _, werr := bp.Write(f.Payload[1:]); werr != nil {
-						return
-					}
+					// A write error means the consumer closed Stdout. The
+					// process goes on, so keep draining and discard: leaving
+					// frames unread would stall every other stream.
+					_, _ = bp.Write(f.Payload[1:])
+				}
+			case f.Op == proto.OpExecData:
+				if m, merr := proto.Decode[proto.ExecDataMeta](f.Payload); merr == nil && m.FD == "in" {
+					stdin.onReport(m)
 				}
 			case f.Op == proto.OpExecExit:
 				exit, xerr := proto.Decode[proto.ExecExit](f.Payload)
@@ -331,13 +387,24 @@ func (g *GuestSession) Exec(ctx context.Context, spec ExecSpec) (*ExecHandle, er
 				if xerr == nil {
 					code, killed = exit.Code, exit.Killed
 				}
-				exitOnce.Do(func() { exitCh <- ExitInfo{Code: code, Killed: killed} })
+				// Closed first, so that whoever has seen the exit also gets an
+				// error from Signal.
 				st.Close()
+				exitOnce.Do(func() { exitCh <- ExitInfo{Code: code, Killed: killed} })
 				return
 			}
 		}
 	}()
 	return h, nil
+}
+
+// killExec kills an exec whose own stream is unusable. Best effort: with the
+// connection down the agent kills it anyway.
+func (g *GuestSession) killExec(execID string) {
+	st, err := g.mux.Open(proto.OpExecSignal, proto.Encode(proto.ExecSignal{ExecID: execID, Signal: "KILL"}))
+	if err == nil {
+		st.Close()
+	}
 }
 
 // FsClient wraps filesystem ops; paths are absolute inside the guest.
@@ -466,7 +533,7 @@ func (c *FsClient) Write(ctx context.Context, path string, data []byte, appendMo
 	// 1MiB fail with "frame exceeds MaxFrameSize" after the API handler had
 	// already accepted a 64MiB body. Both agents accumulate OpFsData frames
 	// until FIN, so multi-frame writes are the intended encoding.
-	st, err := c.g.mux.Open(proto.OpFsReq, mustJSON(proto.FsRequest{Op: "write", Path: path, Append: appendMode, Mode: 0o644}))
+	st, err := c.g.mux.Open(proto.OpFsReq, mustJSON(proto.FsRequest{Op: "write", Path: path, Append: appendMode, Mode: 0o644, Length: int64(len(data))}))
 	if err != nil {
 		return err
 	}
@@ -516,21 +583,58 @@ func (c *FsClient) Stat(ctx context.Context, path string) (*proto.FsEntry, error
 	return &e, nil
 }
 
-// Reseed drives the uniqueness protocol after every restore (plan §7.4).
+// Reseed drives the uniqueness protocol after every restore (plan §7.4). It waits
+// for the handshake first, so an incompatible agent is refused before it is sent
+// anything, and it fails unless the agent proves it has a new identity.
 func (g *GuestSession) Reseed(vmgenid string, timeout time.Duration) (ReseedAck, error) {
-	st, err := g.mux.Open(proto.OpReseed, proto.Encode(proto.Reseed{VMGenID: vmgenid}))
+	hello, err := g.Hello(timeout)
+	if err != nil {
+		return ReseedAck{}, err
+	}
+	req := proto.Reseed{VMGenID: vmgenid}
+	if hello.Has(proto.FeatureReseedEntropy) {
+		entropy := make([]byte, 64)
+		if _, err := rand.Read(entropy); err != nil {
+			return ReseedAck{}, fmt.Errorf("reseed entropy: %w", err)
+		}
+		req.Entropy = hex.EncodeToString(entropy)
+	}
+	if hello.Has(proto.FeatureTimeSync) {
+		req.HostUnixNanos = time.Now().UnixNano()
+	}
+	st, err := g.mux.Open(proto.OpReseed, proto.Encode(req))
 	if err != nil {
 		return ReseedAck{}, err
 	}
 	defer st.Close()
 	f, err := frameWithTimeout(st, timeout)
 	if err != nil {
-		return ReseedAck{}, err
+		return ReseedAck{}, fmt.Errorf("reseed: %w", err)
 	}
 	if f.Op != proto.OpReseedAck {
 		return ReseedAck{}, fmt.Errorf("expected RESEED_ACK, got op %d", f.Op)
 	}
-	return proto.Decode[ReseedAck](f.Payload)
+	ack, err := proto.Decode[proto.ReseedAck](f.Payload)
+	if err != nil {
+		return ReseedAck{}, fmt.Errorf("reseed ack: %w", err)
+	}
+	if ack.Error != "" {
+		return ReseedAck{}, fmt.Errorf("guest reseed failed: %s", clip(ack.Error))
+	}
+	// Agents without the error field report a failure as a machine id.
+	if id, err := hex.DecodeString(ack.MachineID); err != nil || len(id) != 16 {
+		return ReseedAck{}, fmt.Errorf("guest reseed returned an invalid machine id %q", clip(ack.MachineID))
+	}
+	return ReseedAck{MachineID: ack.MachineID, SSHFingerprint: ack.SSHFingerprint}, nil
+}
+
+// clip bounds guest-supplied text that ends up in errors and logs.
+func clip(s string) string {
+	const max = 300
+	if len(s) > max {
+		return s[:max] + "..."
+	}
+	return s
 }
 
 func (g *GuestSession) LatestMetrics() (*GuestMetrics, bool) {

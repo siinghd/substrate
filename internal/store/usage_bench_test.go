@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -45,5 +46,20 @@ func benchUsage(b *testing.B, insert func(Store, context.Context, []UsageSample)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		insert(s, ctx, rows)
+	}
+}
+
+// BenchmarkCommit measures the smallest acknowledged write, which is what a
+// node's API pays per mutation for surviving a power cut.
+func BenchmarkCommit(b *testing.B) {
+	s, err := OpenSQLite(b.TempDir() + "/bench.db")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	for i := range b.N {
+		if err := s.CreateOrg(context.Background(), &Org{ID: fmt.Sprint("org_", i), CreatedAt: time.Now()}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

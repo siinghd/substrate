@@ -16,15 +16,15 @@
 //
 // The guest agent is the same `substrate-shim` speaking the same SGP/1 protocol
 // as every other tier; only the containment around it differs. The shim is
-// copied into the sandbox rootfs and reached over a unix socket bind-mounted
-// out to the host, which keeps the protocol, exec, fs and ports paths identical
-// across tiers.
+// bind-mounted read-only into the sandbox and reached over a unix socket in a
+// directory shared with the host, which keeps the protocol, exec, fs and ports
+// paths identical across tiers.
 package gvisor
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"debug/elf"
 	"encoding/hex"
@@ -39,8 +39,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/substrate-sh/substrate/internal/ids"
 	"github.com/substrate-sh/substrate/internal/metrics"
@@ -58,9 +56,29 @@ type Config struct {
 	// TemplateDir holds node-prepared, SHARED, read-only template rootfs
 	// trees. One per distinct template, not one per sandbox.
 	TemplateDir string
-	// OverlaySizeMiB caps how much a single sandbox may write. Guest writes go
-	// to a private overlay filestore, never to the template.
+	// DiskDir holds one disk per sandbox, with everything its guest wrote.
+	DiskDir string
+	// OverlaySizeMiB is the size of a new disk, which caps how much a single
+	// sandbox may write. Existing disks keep the size they were made with.
 	OverlaySizeMiB int
+	// DiskReserveMiB of DiskDir's volume are never promised to sandboxes.
+	DiskReserveMiB int
+	// DiskOvercommit is how many times over the rest may be promised. Below 1
+	// means 1: every disk can be filled.
+	DiskOvercommit float64
+	// TemplateRoots are the only directories a template rootfs may come from.
+	// Empty refuses every template: noded copies the tree as root.
+	TemplateRoots []string
+	// DNS lists resolver addresses for a generated, read-only
+	// /etc/resolv.conf. Empty leaves the template's own file in place.
+	DNS []string
+	// CgroupParent names the cgroup v2 slice, directly under the cgroup root,
+	// that holds every sandbox and carries the aggregate cap.
+	CgroupParent string
+	// SliceMemoryMiB and SliceCPUMillis cap all sandboxes together. Zero means
+	// the host's capacity minus a reserve.
+	SliceMemoryMiB int
+	SliceCPUMillis int
 	// StateDir holds runsc's own container state (its --root).
 	StateDir string
 	// BundleDir is where per-sandbox OCI bundles are built.
@@ -76,14 +94,43 @@ type Config struct {
 	// Network is passed to runsc. "none" until the netns layer is wired in;
 	// see internal/netns, which is correct but not yet in the data path.
 	Network string
-	Log     func(string, ...any)
+	// RefuseOldRunsc starts sandboxes from their disks rather than run them on
+	// another version of runsc than RunscBin. That loses their memory, but an old
+	// version kept for it also keeps its security bugs.
+	RefuseOldRunsc bool
+	Log            func(string, ...any)
+	// Warn receives failures an operator must see. Defaults to Log.
+	Warn func(string, ...any)
 }
 
 type Driver struct {
 	cfg Config
+	cg  *cgroupSlice
+	// disks holds what outlives a container.
+	disks *diskStore
+
+	// Mounting needs root; tests replace these.
+	mountSock   func(dir string) error
+	unmountSock func(dir string) error
+	openSock    func(id string, dev uint64) (*os.File, error)
+
+	// reacceptWindow must be comfortably shorter than the agent's own give-up
+	// window (10 minutes), so the host is still listening while the agent still dials.
+	// reacceptPoll bounds how long a DEAD sandbox can look alive.
+	reacceptWindow time.Duration
+	reacceptPoll   time.Duration
+	// adoptWait is how long the agent of a sandbox that is taken over may take to
+	// connect. If noded died in the middle of a pause, the agent notices that only
+	// when it next has something to report, after up to 15s.
+	adoptWait time.Duration
+	// recoverWait is when Recover stops taking over sandboxes, however many are
+	// left: noded serves nobody before it returns.
+	recoverWait time.Duration
 
 	mu   sync.Mutex
 	live map[string]*machine
+	// unstopped are containers that Recover found and could not stop.
+	unstopped map[string]bool
 
 	// tmplMu guards the prepared-template cache. Preparation happens once per
 	// template per node, so a single mutex is the right trade: it can briefly
@@ -91,6 +138,12 @@ type Driver struct {
 	// there is no per-key lock table to get wrong.
 	tmplMu sync.Mutex
 	tmpl   map[string]string
+
+	// versionsMu guards the copies of runsc and the agent and the records of who
+	// uses them. runscStamp tells whether runscName is still the configured runsc.
+	versionsMu sync.Mutex
+	runscStamp string
+	runscName  string
 }
 
 func NewDriver(cfg Config) *Driver {
@@ -115,6 +168,12 @@ func NewDriver(cfg Config) *Driver {
 	if cfg.TemplateDir == "" {
 		cfg.TemplateDir = "/var/lib/substrate/gvisor/templates"
 	}
+	if cfg.DiskDir == "" {
+		cfg.DiskDir = "/var/lib/substrate/gvisor-disks"
+	}
+	if !(cfg.DiskOvercommit >= 1) {
+		cfg.DiskOvercommit = 1
+	}
 	if cfg.OverlaySizeMiB <= 0 {
 		// A default that is generous for real work and still bounded. Without
 		// ANY ceiling one guest filled the node's data volume for every other
@@ -125,7 +184,26 @@ func NewDriver(cfg Config) *Driver {
 	if cfg.Log == nil {
 		cfg.Log = func(string, ...any) {}
 	}
-	return &Driver{cfg: cfg, live: map[string]*machine{}, tmpl: map[string]string{}}
+	if cfg.Warn == nil {
+		cfg.Warn = cfg.Log
+	}
+	if cfg.CgroupParent == "" {
+		cfg.CgroupParent = defaultCgroupParent
+	}
+	d := &Driver{
+		cfg: cfg,
+		cg: &cgroupSlice{
+			root: defaultCgroupRoot, parent: cfg.CgroupParent,
+			memoryMiB: cfg.SliceMemoryMiB, cpuMillis: cfg.SliceCPUMillis,
+		},
+		mountSock: mountSockTmpfs, unmountSock: unmountAll,
+		reacceptWindow: 45 * time.Second, reacceptPoll: 2 * time.Second,
+		adoptWait: 30 * time.Second, recoverWait: 90 * time.Second,
+		live: map[string]*machine{}, unstopped: map[string]bool{}, tmpl: map[string]string{},
+	}
+	d.openSock = d.openSandboxSock
+	d.disks = newDiskStore(&d.cfg)
+	return d
 }
 
 var _ vmm.Driver = (*Driver)(nil)
@@ -135,30 +213,106 @@ const tierName = "kernel"
 
 func (d *Driver) Name() string { return "gvisor" }
 
-// Caps reports Pause=false deliberately. runsc HAS checkpoint/restore, but it
-// is not wired here yet, and claiming a pause capability the reconciler would
-// then call is worse than reporting the truth: idle-pause would fail on every
-// sandbox on the node.
+// Caps reports no snapshots: a copy of a running sandbox would share its agent
+// token and identity with the original.
 func (d *Driver) Caps() vmm.Caps {
-	return vmm.Caps{Tier: "kernel", Pause: false, Snapshot: false, LiveFork: false}
+	return vmm.Caps{Tier: "kernel", Pause: true, Snapshot: false, LiveFork: false}
 }
 
-// containerID is the runsc container id for a sandbox. Validated, because it
-// reaches an exec argument.
-func containerID(sandboxID string) string { return "substrate-" + sandboxID }
+const containerPrefix = "substrate-"
+
+// containerID is the runsc container id for a sandbox, and the name of its
+// cgroup. Callers validate the sandbox id, because this reaches exec arguments
+// and host paths.
+func containerID(sandboxID string) string { return containerPrefix + sandboxID }
 
 func (d *Driver) bundlePath(sandboxID string) string {
 	return filepath.Join(d.cfg.BundleDir, sandboxID)
 }
 
+// runscTimeout bounds one runsc command. Teardown callers often pass a context
+// with no deadline, and a wedged runsc must not hold a sandbox's lock forever.
+const runscTimeout = 20 * time.Second
+
+// runsc runs one short command of the configured version and returns its stdout.
+// For a command about one sandbox, use runscOn.
 func (d *Driver) runsc(ctx context.Context, args ...string) ([]byte, error) {
+	return d.runscFor(ctx, d.cfg.RunscBin, runscTimeout, args...)
+}
+
+// runscOn is runsc in the version that container cid runs on.
+func (d *Driver) runscOn(ctx context.Context, cid string, args ...string) ([]byte, error) {
+	id, _ := sandboxOf(cid)
+	return d.runscFor(ctx, d.runscOf(id), runscTimeout, args...)
+}
+
+// runscFor runs bin. Stderr is kept apart because runsc writes warnings there that
+// would corrupt parsed output.
+func (d *Driver) runscFor(ctx context.Context, bin string, timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	full := append([]string{"--root", d.cfg.StateDir}, args...)
-	cmd := exec.CommandContext(ctx, d.cfg.RunscBin, full...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return out, fmt.Errorf("runsc %s: %w: %s", strings.Join(args, " "), err, truncate(out))
+	cmd := exec.CommandContext(ctx, bin, full...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	// A killed runsc may leave children holding the pipes open.
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Run(); err != nil {
+		return stdout.Bytes(), fmt.Errorf("runsc %s: %w: %s", strings.Join(args, " "), err, truncate(stderr.Bytes()))
 	}
-	return out, nil
+	return stdout.Bytes(), nil
+}
+
+// destroyContainer stops and removes a sandbox's container. A nil error means
+// no process of it is left, which callers rely on before touching its files.
+func (d *Driver) destroyContainer(ctx context.Context, sandboxID string) error {
+	cid := containerID(sandboxID)
+	_, err := d.runscOn(ctx, cid, "delete", "-force", cid)
+	if err != nil && !alreadyGone(err) {
+		metrics.IncDriverError(tierName, "delete")
+		d.cfg.Warn("runsc could not delete a sandbox; killing its cgroup", "sandbox", sandboxID, "err", err.Error())
+		// The caller's deadline may be what failed the delete.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), runscTimeout)
+		defer cancel()
+		if kerr := d.cg.kill(sandboxID); kerr != nil {
+			return errors.Join(err, fmt.Errorf("kill sandbox cgroup: %w", kerr))
+		}
+		// With its processes dead, runsc only has the record left to remove.
+		if _, err := d.runscOn(ctx, cid, "delete", "-force", cid); err != nil && !alreadyGone(err) {
+			return fmt.Errorf("remove container: %w", err)
+		}
+	}
+	// Also needed when the delete succeeded: runsc forgets a container even
+	// if stopping it failed, and a leftover cgroup makes the next run skip
+	// every limit.
+	rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return d.cg.remove(rmCtx, sandboxID)
+}
+
+// halt stops a sandbox and unmounts what it used. Its disk stays, so it can be
+// started again. If the container survives, so do its socket directory and bundle:
+// they are what a retry needs.
+func (d *Driver) halt(ctx context.Context, sandboxID string) error {
+	if err := d.destroyContainer(ctx, sandboxID); err != nil {
+		// Even then nothing here may keep the disk mounted: whenever the last
+		// process does die, the kernel cleans up without us.
+		return errors.Join(err, d.disks.release(sandboxID))
+	}
+	return errors.Join(d.forgetLive(sandboxID), d.disks.release(sandboxID), d.removeSockDir(sandboxID))
+}
+
+// reap removes everything the driver keeps for a sandbox, its disk included. Only
+// for sandboxes that are destroyed or unknown.
+func (d *Driver) reap(ctx context.Context, sandboxID string) error {
+	if err := d.halt(ctx, sandboxID); err != nil {
+		return err
+	}
+	if err := errors.Join(d.disks.remove(sandboxID), os.RemoveAll(d.bundlePath(sandboxID))); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Join(d.usesDir(), sandboxID))
 }
 
 // runscDetached starts a container that outlives this call.
@@ -167,7 +321,7 @@ func (d *Driver) runsc(ctx context.Context, args ...string) ([]byte, error) {
 // sentry inherits the pipe, so CombinedOutput waits for an EOF that never
 // comes and the create hangs forever. Output goes to a real file in the
 // bundle, which also leaves something to read when a sandbox fails to start.
-func (d *Driver) runscDetached(ctx context.Context, bundle string, args ...string) error {
+func (d *Driver) runscDetached(ctx context.Context, bin, bundle string, args ...string) error {
 	logPath := filepath.Join(bundle, "runsc.log")
 	lf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -176,7 +330,7 @@ func (d *Driver) runscDetached(ctx context.Context, bundle string, args ...strin
 	defer lf.Close()
 
 	full := append([]string{"--root", d.cfg.StateDir}, args...)
-	cmd := exec.CommandContext(ctx, d.cfg.RunscBin, full...)
+	cmd := exec.CommandContext(ctx, bin, full...)
 	cmd.Stdout = lf
 	cmd.Stderr = lf
 	if err := cmd.Run(); err != nil {
@@ -198,81 +352,25 @@ func truncate(b []byte) string {
 	return strings.TrimSpace(string(b))
 }
 
+// Create starts a sandbox: a new one on an empty disk, and one that ran before on
+// the disk it had. A failed Create leaves the disk, because the guest may have run.
 func (d *Driver) Create(ctx context.Context, spec vmm.Spec) (vmm.Machine, error) {
+	return d.start(ctx, spec, nil)
+}
+
+// start boots a sandbox, or continues it from img if that is not nil.
+func (d *Driver) start(ctx context.Context, spec vmm.Spec, img *pauseImage) (_ vmm.Machine, err error) {
+	op := "sandbox_create"
+	if img != nil {
+		op = "sandbox_restore"
+	}
 	if !ids.ValidSandboxID(spec.ID) {
 		return nil, fmt.Errorf("refusing hostile sandbox id %q", spec.ID)
 	}
-	createStart := time.Now()
 	bundle := d.bundlePath(spec.ID)
-	overlayDir := filepath.Join(bundle, "overlay")
-	// The socket directory lives OUTSIDE the bundle, under a short base: unix
-	// socket paths are capped near 108 bytes, and a bundle under a deep
-	// data_dir silently blows that with "bind: invalid argument". It is
-	// bind-mounted into the sandbox and is the only host path it can reach.
-	sockDir := filepath.Join(d.cfg.SockDir, spec.ID)
 
-	// Two separate obligations, because they are not equally optional:
-	// stopContainer removes a RUNNING sandbox, cleanupFiles removes evidence.
-	// They used to be one closure behind one debug flag, so
-	// SUBSTRATE_KEEP_FAILED_BUNDLE=1 -- a flag whose whole purpose is to keep
-	// files around to read -- also skipped the container teardown, orphaning a
-	// live gVisor sandbox running tenant code with no supervisor, no registry
-	// entry and nothing that would ever reap it.
-	var stopContainer func()
-	cleanupFiles := func() { _ = os.RemoveAll(bundle); _ = os.RemoveAll(sockDir) }
-	ok := false
-	defer func() {
-		if ok {
-			return
-		}
-		if stopContainer != nil {
-			stopContainer()
-		}
-		// A failed start otherwise leaves nothing to look at: the bundle, its
-		// config.json and runsc's log are the only evidence of why. Operators
-		// (and this driver's own tests) can keep them.
-		if os.Getenv("SUBSTRATE_KEEP_FAILED_BUNDLE") == "1" {
-			d.cfg.Log("keeping failed sandbox bundle for inspection", "sandbox", spec.ID, "bundle", bundle)
-			return
-		}
-		cleanupFiles()
-	}()
-
-	// The bundle is 0700: only the node agent can traverse into it.
-	if err := os.MkdirAll(bundle, 0o700); err != nil {
-		return nil, err
-	}
-	// The overlay filestore lives in the bundle. runsc creates the file and
-	// unlinks it immediately, holding it by fd, so it cleans itself up when
-	// the sandbox dies -- there is no per-sandbox rootfs tree to reap.
-	if err := os.MkdirAll(overlayDir, 0o700); err != nil {
-		return nil, err
-	}
-	// Socket directories are 0700, owned by the node agent.
+	// Cheap refusals first, before anything exists to clean up.
 	//
-	// These were 0777 while the SANDBOX created the socket -- it binds as
-	// in-sandbox uid 0 with an empty capability set, so no CAP_DAC_OVERRIDE and
-	// no writing to a directory it does not own. That reasoning stopped
-	// applying the moment the direction was inverted and the HOST became the
-	// listener, but the mode (and a comment claiming the parent was 0700, which
-	// stopped being true when the sock dir moved out of the bundle) stayed.
-	//
-	// The result was a world-writable directory holding a socket that IS the
-	// guest agent's identity: any local user could race the real agent to
-	// connect, be accepted as the agent, and then answer every exec and fs call
-	// the platform made for that sandbox. Both directories are locked down now.
-	if err := os.MkdirAll(d.cfg.SockDir, 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(d.cfg.SockDir, 0o700); err != nil { // MkdirAll respects umask
-		return nil, err
-	}
-	if err := os.MkdirAll(sockDir, 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(sockDir, 0o700); err != nil {
-		return nil, err
-	}
 	// The agent must be STATIC. It runs inside a TENANT-supplied rootfs; a
 	// dynamically linked agent needs that rootfs to contain a matching loader
 	// and libc, which an Alpine (musl), distroless or scratch image does not
@@ -284,17 +382,109 @@ func (d *Driver) Create(ctx context.Context, spec vmm.Spec) (vmm.Machine, error)
 		metrics.IncDriverError(tierName, "shim_not_static")
 		return nil, err
 	}
-
+	// The socket directory lives OUTSIDE the bundle, under a short base: unix
+	// socket paths are capped near 108 bytes, and a bundle under a deep
+	// data_dir silently blows that with "bind: invalid argument".
+	hostSock := filepath.Join(d.sockPath(spec.ID), agentSock)
+	if len(hostSock) > maxUnixPath {
+		return nil, fmt.Errorf("agent socket path %q is %d bytes; the kernel limit is %d — configure a shorter gvisor sock_dir",
+			hostSock, len(hostSock), maxUnixPath)
+	}
 	t0 := time.Now()
-	rootfs, err := d.prepareTemplate(spec.Template.RootfsPath)
+	template, err := d.templateFor(spec.ID, spec.Template.RootfsPath)
 	if err != nil {
 		metrics.IncDriverError(tierName, "prepare_template")
 		return nil, fmt.Errorf("prepare template: %w", err)
 	}
-	metrics.ObserveStage("sandbox_create", "stage_rootfs", time.Since(t0))
+	metrics.ObserveStage(op, "stage_rootfs", time.Since(t0))
+	swap, err := d.cg.ensure()
+	if err != nil {
+		metrics.IncDriverError(tierName, "cgroup")
+		return nil, fmt.Errorf("prepare sandbox cgroup: %w", err)
+	}
 
-	if err := writeOCIConfig(bundle, sockDir, d.cfg.ShimBin, rootfs, spec); err != nil {
-		return nil, fmt.Errorf("write oci config: %w", err)
+	// Stop any previous container of this id BEFORE staging a single file. Its
+	// guest could otherwise still be writing to the socket directory, and
+	// `runsc run` refuses an id that exists. A failure here must fail the
+	// create: we do not know that the old sandbox is dead.
+	if m := d.tracked(spec.ID); m != nil {
+		if err := m.Kill(); err != nil {
+			return nil, fmt.Errorf("stop previous sandbox: %w", err)
+		}
+	}
+	if err := d.destroyContainer(ctx, spec.ID); err != nil {
+		return nil, fmt.Errorf("remove previous container: %w", err)
+	}
+
+	started := false
+	ok := false
+	loading := "" // the image, once it is claimed
+	defer func() {
+		if loading == "" {
+			return
+		}
+		if rerr := os.RemoveAll(loading); rerr != nil {
+			d.cfg.Warn("could not remove a used pause image", "sandbox", spec.ID, "err", rerr.Error())
+		}
+		if err != nil {
+			err = fmt.Errorf("%w: %w", vmm.ErrImageLost, err)
+		}
+	}()
+	defer func() {
+		if ok {
+			return
+		}
+		// Removing a RUNNING sandbox is not optional, even when an operator
+		// asked to keep the files: skipping it would orphan a live sandbox
+		// running tenant code with nothing that would ever reap it.
+		if started {
+			if err := d.halt(context.WithoutCancel(ctx), spec.ID); err != nil {
+				d.cfg.Warn("could not clean up after a failed create; keeping its files for a retry", "sandbox", spec.ID, "err", err.Error())
+				return
+			}
+		}
+		if err := d.disks.release(spec.ID); err != nil {
+			d.cfg.Warn("could not unmount sandbox disk", "sandbox", spec.ID, "err", err.Error())
+		}
+		if err := d.removeSockDir(spec.ID); err != nil {
+			d.cfg.Warn("could not remove agent socket dir", "sandbox", spec.ID, "err", err.Error())
+		}
+		// A failed start otherwise leaves nothing to look at: the bundle, its
+		// config.json and runsc's log are the only evidence of why.
+		if os.Getenv("SUBSTRATE_KEEP_FAILED_BUNDLE") == "1" {
+			d.cfg.Log("keeping failed sandbox bundle for inspection", "sandbox", spec.ID, "bundle", bundle)
+			return
+		}
+		if err := os.RemoveAll(bundle); err != nil {
+			d.cfg.Warn("could not remove failed bundle", "sandbox", spec.ID, "err", err.Error())
+		}
+	}()
+
+	// The bundle is 0700: only the node agent can traverse into it.
+	if err := os.MkdirAll(bundle, 0o700); err != nil {
+		return nil, err
+	}
+	// Before the disk is mounted: Recover finds a crashed sandbox by it.
+	sockDir, err := d.newSockDir(spec.ID)
+	if err != nil {
+		return nil, err
+	}
+	diskStart := time.Now()
+	rootfs, err := d.disks.attach(ctx, spec.ID, template)
+	if err != nil {
+		if !errors.Is(err, vmm.ErrNoCapacity) {
+			metrics.IncDriverError(tierName, "disk")
+		}
+		return nil, err
+	}
+	metrics.ObserveStage(op, "attach_disk", time.Since(diskStart))
+	lim := limitsFor(spec.Template)
+	runsOn, err := d.pin(spec.ID, img)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.writeBundle(bundle, sockDir, rootfs, d.agentPath(runsOn.Agent), spec, lim, swap); err != nil {
+		return nil, fmt.Errorf("write bundle: %w", err)
 	}
 
 	// THE HOST LISTENS; the agent inside the sandbox connects out.
@@ -309,12 +499,6 @@ func (d *Driver) Create(ctx context.Context, spec vmm.Spec) (vmm.Machine, error)
 	//
 	// Listening on the host side also removes a race: the socket exists before
 	// the sandbox starts, so the agent can never dial too early.
-	hostSock := filepath.Join(sockDir, agentSock)
-	if len(hostSock) > maxUnixPath {
-		return nil, fmt.Errorf("agent socket path %q is %d bytes; the kernel limit is %d — configure a shorter gvisor sock_dir",
-			hostSock, len(hostSock), maxUnixPath)
-	}
-	_ = os.Remove(hostSock)
 	ln, err := net.Listen("unix", hostSock)
 	if err != nil {
 		return nil, fmt.Errorf("listen for guest agent: %w", err)
@@ -343,22 +527,20 @@ func (d *Driver) Create(ctx context.Context, spec vmm.Spec) (vmm.Machine, error)
 	// directory; the agent reads it and unlinks it before any guest code can
 	// exist (it is PID 1 and the spec starts nothing else), so it never
 	// survives anywhere a tenant can read.
-	token, err := newAgentToken()
-	if err != nil {
-		return nil, err
+	//
+	// A restored agent already has its token, and guest code runs beside it: a
+	// file with the token would be readable by all of it.
+	var token string
+	if img != nil {
+		token = img.agent.Token
+	} else {
+		if token, err = newAgentToken(); err != nil {
+			return nil, err
+		}
+		if err := writeToken(filepath.Join(sockDir, agentToken), token); err != nil {
+			return nil, fmt.Errorf("write agent token: %w", err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(sockDir, agentToken), []byte(token), 0o600); err != nil {
-		return nil, fmt.Errorf("write agent token: %w", err)
-	}
-
-	cid := containerID(spec.ID)
-	// Clear any stale record for this id before starting. A sandbox that
-	// stopped on its own leaves its container in runsc's state dir, and
-	// `runsc run` then fails "container with id … already exists" -- forever,
-	// on every reconcile retry, making the sandbox permanently unstartable
-	// while the failure path deletes its bundle and with it everything the
-	// guest had written. Best-effort: a missing container is the normal case.
-	_, _ = d.runsc(ctx, "delete", "-force", cid)
 
 	// Detached: the container outlives this call and is supervised below.
 	// --host-uds=open is the MINIMUM that lets the agent connect out: it grants
@@ -374,14 +556,13 @@ func (d *Driver) Create(ctx context.Context, spec vmm.Spec) (vmm.Machine, error)
 	// subprocess. See machine.VMMpid.
 	spawnStart := time.Now()
 	pidFile := filepath.Join(bundle, "sentry.pid")
+	if err := os.Remove(pidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err // a stale pid would attribute usage to a stranger
+	}
 	//
-	// --overlay2 is what makes the shared template safe AND bounds the guest.
-	// Writes land in a private filestore under the bundle, capped at
-	// OverlaySizeMiB; the template underneath is never modified. Measured
-	// before the change: a guest wrote 200MB straight onto the host volume and
-	// `df /` inside the sandbox reported the node's real 149.9G/13.4G free.
-	// After: the write stops dead at the cap and `df` reports the cap.
-	overlayArg := fmt.Sprintf("root:dir=%s,size=%dM", overlayDir, d.cfg.OverlaySizeMiB)
+	// --overlay2=none: runsc's own overlay would keep the guest's writes in a
+	// file that ends with the container. The root filesystem already is an
+	// overlay, on a disk that stays and is capped. See diskStore.
 	// "none" is a sandbox with NO network at all -- it cannot install a
 	// package or call an API, which is most of what a sandbox is for. When the
 	// node hands us a namespace, use netstack ("sandbox") so runsc attaches to
@@ -390,65 +571,90 @@ func (d *Driver) Create(ctx context.Context, spec vmm.Spec) (vmm.Machine, error)
 	if spec.Net != nil && spec.Net.NSPath != "" {
 		network = "sandbox"
 	}
-	if err := d.runscDetached(ctx, bundle, "--platform", d.cfg.Platform, "--network", network,
-		"--host-uds", "open", "--overlay2", overlayArg,
-		"run", "--detach", "--pid-file", pidFile, "--bundle", bundle, cid); err != nil {
-		metrics.IncDriverError(tierName, "runsc_run")
+	args := []string{"--platform", d.cfg.Platform, "--network", network,
+		"--host-uds", "open", "--overlay2", "none"}
+	failure := "runsc_run"
+	if img == nil {
+		args = append(args, "run")
+	} else {
+		failure = "runsc_restore"
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		size := img.size()
+		if loading, err = img.claim(); err != nil {
+			return nil, fmt.Errorf("claim pause image: %w", err)
+		}
+		// The image is used up now, so a shutdown must not interrupt: noded would
+		// rather wait and pause the sandbox again than lose its memory.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), transferTimeout(size))
+		defer cancel()
+		args = append(args, "restore", "--image-path", loading)
+	}
+	args = append(args, "--detach", "--pid-file", pidFile, "--bundle", bundle, containerID(spec.ID))
+	started = true // even a failed run can leave processes and a cgroup
+	if err := d.runscDetached(ctx, d.runscPath(runsOn.Runsc), bundle, args...); err != nil {
+		metrics.IncDriverError(tierName, failure)
 		metrics.IncSandboxStart(tierName, "error")
 		return nil, fmt.Errorf("start sandbox: %w", err)
 	}
-	metrics.ObserveStage("sandbox_create", "vmm_spawn", time.Since(spawnStart))
-	// From here on a failure must tear the container down, not just the files.
-	stopContainer = func() {
-		killCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_, _ = d.runsc(killCtx, "kill", "-all", cid, "KILL")
-		_, _ = d.runsc(killCtx, "delete", "-force", cid)
+	metrics.ObserveStage(op, "vmm_spawn", time.Since(spawnStart))
+	if err := d.cg.verify(spec.ID, lim, swap); err != nil {
+		metrics.IncDriverError(tierName, "cgroup")
+		metrics.IncSandboxStart(tierName, "error")
+		return nil, fmt.Errorf("refusing to run an unbounded sandbox: %w", err)
 	}
 
-	connStart := time.Now()
-	sess, err := acceptSession(ln, 30*time.Second)
-	if err != nil {
+	m := &machine{
+		id: spec.ID, cid: containerID(spec.ID), drv: d,
+		bundle: bundle, done: make(chan struct{}),
+		sentry: newSentry(readPIDFile(pidFile)),
+		ln:     ln, token: token, versions: runsOn, limits: lim,
+	}
+	// Before anyone can use the sandbox, and so have something in it to lose.
+	if err := d.recordLive(m, sockDir, runsOn, lim); err != nil {
+		d.cfg.Warn("a crash of noded would cost this sandbox its memory", "sandbox", spec.ID, "err", err.Error())
+	}
+
+	sess, hello, err := acceptAgent(ln, token, 30*time.Second, op, img != nil)
+	if err != nil && sess == nil {
 		metrics.IncDriverError(tierName, "agent_connect")
 		metrics.IncSandboxStart(tierName, "error")
 		return nil, fmt.Errorf("guest agent never connected: %w", err)
 	}
-	metrics.ObserveStage("sandbox_create", "agent_connect", time.Since(connStart))
-
-	helloStart := time.Now()
-	hello, err := authenticate(sess, token, 10*time.Second)
 	if err != nil {
 		sess.Close()
 		metrics.IncDriverError(tierName, "handshake")
 		metrics.IncSandboxStart(tierName, "error")
 		return nil, fmt.Errorf("guest handshake: %w", err)
 	}
-	metrics.ObserveStage("sandbox_create", "guest_handshake", time.Since(helloStart))
-	d.cfg.Log("gvisor sandbox ready", "sandbox", spec.ID, "agent", hello.Agent, "platform", d.cfg.Platform)
-
-	m := &machine{
-		id: spec.ID, cid: cid, spec: spec, sess: sess, drv: d,
-		bundle: bundle, done: make(chan struct{}),
-		sentryPID: readPIDFile(pidFile),
-		ln:        ln, token: token,
+	// The sandbox has the disk in a mount namespace of its own by now. Without
+	// our mounts the kernel unmounts it and frees the loop device as soon as the
+	// sandbox dies, even if noded is killed first, and no other process started
+	// here can inherit a reference that would keep the disk busy.
+	if err := d.disks.release(spec.ID); err != nil {
+		sess.Close()
+		return nil, err
 	}
+	d.cfg.Log("gvisor sandbox ready", "sandbox", spec.ID, "restored", img != nil, "agent", hello.Agent, "platform", d.cfg.Platform)
+
+	m.sess = sess
+	m.touch()
 	lnOwned = true
-	if m.sentryPID <= 0 {
+	if m.sentry.pid <= 0 {
 		// Not fatal -- the sandbox is up and usable -- but it means this
 		// sandbox will report no usage for its whole life. Silent zero-billing
 		// is the inverse of the "registered but never incremented" defect:
 		// the series exists and looks healthy, it is just missing a tenant.
 		metrics.IncDriverError(tierName, "pid_file")
-		d.cfg.Log("no sentry pid: usage will not be sampled for this sandbox",
+		d.cfg.Warn("no sentry pid: usage will not be sampled for this sandbox",
 			"sandbox", spec.ID, "pid_file", pidFile)
 	}
+	d.track(spec.ID, m)
 	go m.supervise()
 
-	d.track(spec.ID, m)
 	ok = true
-	// The same histogram the other tiers report to, so create latency is
-	// comparable across tiers on one dashboard.
-	metrics.ObserveRestore(float64(time.Since(createStart).Milliseconds()), false)
 	metrics.IncSandboxStart(tierName, "ok")
 	return m, nil
 }
@@ -474,6 +680,13 @@ func (d *Driver) track(id string, m *machine) {
 	}()
 }
 
+// tracked returns the live machine for a sandbox, or nil.
+func (d *Driver) tracked(id string) *machine {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.live[id]
+}
+
 // LiveCountForTest reports tracked machines.
 func (d *Driver) LiveCountForTest() int {
 	d.mu.Lock()
@@ -481,35 +694,21 @@ func (d *Driver) LiveCountForTest() int {
 	return len(d.live)
 }
 
-// Restore is not implemented. runsc supports checkpoint/restore, so this is a
-// real future path rather than an impossibility -- but an unimplemented restore
-// must report ErrUnsupported, not silently cold-boot a sandbox and lose its
-// state.
-func (d *Driver) Restore(ctx context.Context, spec vmm.Spec, memFile, snapFile string) (vmm.Machine, error) {
-	return nil, vmm.ErrUnsupported
-}
-
-// Cleanup removes a sandbox's bundle. See vmm.Cleaner.
+// Cleanup removes everything kept for a sandbox, with its files. An error means something may
+// still be running or mounted, and the caller must retry. See vmm.Cleaner.
 func (d *Driver) Cleanup(ctx context.Context, sandboxID string) error {
 	if !ids.ValidSandboxID(sandboxID) {
 		return fmt.Errorf("refusing hostile sandbox id %q", sandboxID)
 	}
-	cid := containerID(sandboxID)
-	_, _ = d.runsc(ctx, "delete", "-force", cid)
-	_ = os.RemoveAll(filepath.Join(d.cfg.SockDir, sandboxID))
-	return os.RemoveAll(d.bundlePath(sandboxID))
-}
-
-func dirExists(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && fi.IsDir()
-}
-
-func seedRootfs(dst, src string) error {
-	out, err := exec.Command("cp", "-a", filepath.Clean(src)+"/.", dst).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %s", err, truncate(out))
+	if m := d.tracked(sandboxID); m != nil {
+		if err := m.Kill(); err != nil {
+			return err
+		}
 	}
+	if err := d.reap(ctx, sandboxID); err != nil {
+		return err
+	}
+	d.collect() // it may have been the last on an old version
 	return nil
 }
 
@@ -528,101 +727,6 @@ func readPIDFile(path string) int {
 		return 0
 	}
 	return n
-}
-
-// prepareTemplate returns a SHARED, node-owned rootfs tree for a template,
-// copying it at most once per template per node.
-//
-// Create used to copy the whole template tree per sandbox (`seedRootfs`, a full
-// per-file walk, measured at 24.8ms on a 9MB alpine and O(template size) on
-// anything real) and then hand the copy to the guest to write. That was
-// expensive AND it was the reason two separate defects existed: the guest could
-// fill the node volume through it, and it could plant a symlink in it to
-// redirect the next shim staging onto an arbitrary host path.
-//
-// With a size-capped overlay stacked on top (see Create) the template is never
-// written by anyone, so there is nothing to give each sandbox its own copy OF.
-// One tree, read by all of them.
-//
-// Preparation is: copy the operator's template once, then create the two bind
-// MOUNT POINTS. Those have to exist in the lower layer -- verified: runsc
-// creates a missing bind destination in the template directory itself, not in
-// the overlay -- which is exactly why this is a node-owned copy and not the
-// operator's original directory.
-func (d *Driver) prepareTemplate(src string) (string, error) {
-	if src == "" || !dirExists(src) {
-		return "", fmt.Errorf("template rootfs %q does not exist", src)
-	}
-	abs, err := filepath.Abs(src)
-	if err != nil {
-		return "", err
-	}
-	fi, err := os.Stat(abs)
-	if err != nil {
-		return "", err
-	}
-	// Keyed on path AND mtime so replacing a template produces a new tree
-	// rather than silently serving the old one. A template edited in place
-	// WITHOUT touching its top directory keeps the old key; templates are
-	// built as immutable trees by cmd/templates-build, so that is the
-	// documented contract rather than an oversight.
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", abs, fi.ModTime().UnixNano())))
-	key := hex.EncodeToString(sum[:16])
-	dst := filepath.Join(d.cfg.TemplateDir, key)
-
-	d.tmplMu.Lock()
-	defer d.tmplMu.Unlock()
-	if p, ok := d.tmpl[key]; ok {
-		return p, nil
-	}
-	// A previous run of this node may have prepared it already. The marker is
-	// written LAST, so its presence means the copy completed.
-	marker := filepath.Join(dst, ".substrate-ready")
-	if _, err := os.Stat(marker); err == nil {
-		d.tmpl[key] = dst
-		return dst, nil
-	}
-
-	if err := os.MkdirAll(d.cfg.TemplateDir, 0o755); err != nil {
-		return "", err
-	}
-	// Build under a temporary name and rename: a create interrupted halfway
-	// must never leave a partial tree that a later create would trust.
-	tmp, err := os.MkdirTemp(d.cfg.TemplateDir, ".prep-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(tmp)
-	staging := filepath.Join(tmp, "rootfs")
-	if err := os.MkdirAll(staging, 0o755); err != nil {
-		return "", err
-	}
-	if err := seedRootfs(staging, abs); err != nil {
-		return "", fmt.Errorf("copy template: %w", err)
-	}
-	// Directories ordinary guest code expects, plus the two bind mount points.
-	for _, sub := range []string{"proc", "sys", "dev", "dev/pts", "dev/shm", "tmp", "etc", "root", "run", sockDirGuest} {
-		_ = os.MkdirAll(filepath.Join(staging, sub), 0o755)
-	}
-	f, err := os.OpenFile(filepath.Join(staging, shimInGuest), os.O_CREATE|os.O_WRONLY, 0o755)
-	if err != nil {
-		return "", fmt.Errorf("create shim mount point: %w", err)
-	}
-	f.Close()
-	if err := os.WriteFile(filepath.Join(staging, ".substrate-ready"), []byte(abs+"\n"), 0o444); err != nil {
-		return "", err
-	}
-	if err := os.Rename(staging, dst); err != nil {
-		if os.IsExist(err) || errors.Is(err, unix.ENOTEMPTY) {
-			// Another node process won the race; its tree is as good as ours.
-			d.tmpl[key] = dst
-			return dst, nil
-		}
-		return "", fmt.Errorf("publish template: %w", err)
-	}
-	d.cfg.Log("prepared shared template", "src", abs, "path", dst)
-	d.tmpl[key] = dst
-	return dst, nil
 }
 
 // requireStatic refuses to stage a guest agent that needs a dynamic loader.
@@ -665,10 +769,38 @@ func acceptSession(ln net.Listener, timeout time.Duration) (*vmm.GuestSession, e
 	return vmm.NewGuestSession(conn), nil
 }
 
+// acceptAgent waits for the agent and checks that it is ours. In a new sandbox it
+// is the only process, so a failed handshake is final and the session is returned
+// with the error. In a restored one other guest code runs too and may connect
+// first; it is turned away and the wait goes on.
+func acceptAgent(ln net.Listener, token string, timeout time.Duration, op string, restored bool) (*vmm.GuestSession, *proto.Hello, error) {
+	const helloTimeout = 10 * time.Second
+	start := time.Now()
+	for deadline := start.Add(timeout); ; {
+		sess, err := acceptSession(ln, time.Until(deadline))
+		if err != nil {
+			return nil, nil, err
+		}
+		connected := time.Now()
+		hello, err := authenticate(sess, token, helloTimeout)
+		if err == nil {
+			metrics.ObserveStage(op, "agent_connect", connected.Sub(start))
+			metrics.ObserveStage(op, "guest_handshake", time.Since(connected))
+		}
+		if err == nil || !restored {
+			return sess, hello, err
+		}
+		sess.Close()
+		metrics.IncDriverError(tierName, "agent_auth_failed")
+	}
+}
+
+const agentTokenBytes = 32
+
 // newAgentToken mints the agent's credential: 32 bytes of crypto randomness,
 // hex encoded so it survives a text file and a JSON field unchanged.
 func newAgentToken() (string, error) {
-	b := make([]byte, 32)
+	b := make([]byte, agentTokenBytes)
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("generate agent token: %w", err)
 	}
@@ -710,7 +842,7 @@ type runscState struct {
 }
 
 func (d *Driver) state(ctx context.Context, cid string) (runscState, error) {
-	out, err := d.runsc(ctx, "state", cid)
+	out, err := d.runscOn(ctx, cid, "state", cid)
 	if err != nil {
 		return runscState{}, err
 	}

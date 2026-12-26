@@ -5,15 +5,13 @@
 package auth
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -41,9 +39,38 @@ const (
 type Principal struct {
 	Kind      Kind
 	OrgID     string
-	ProjectID string   // project keys + sandbox tokens
-	SandboxID string   // sandbox tokens only
+	ProjectID string // project keys + sandbox tokens
+	// SandboxID, when set, is the only sandbox the principal may touch. Always
+	// set for sandbox tokens.
+	SandboxID string
 	Scopes    []string // sandbox tokens: exec, fs, ports
+	// ExpiresAt is when a sandbox token ends. A token minted from it must not
+	// outlive it.
+	ExpiresAt time.Time
+	// TokenEpoch is the epoch a sandbox token was minted in; see Claims.
+	TokenEpoch int64
+	// MaxSandboxes is the project quota a cell asserted; 0 means it named none.
+	MaxSandboxes int
+}
+
+// Key identifies the principal for rate limits. All tokens of one sandbox share
+// it, whatever their scopes: otherwise minting tokens would raise the limit.
+func (p *Principal) Key() string {
+	return strings.Join([]string{string(p.Kind), p.OrgID, p.ProjectID, p.SandboxID}, ":")
+}
+
+// IdempotencyKey identifies the principal for stored responses. Unlike Key it
+// tells apart tokens with different scopes, because a replay skips the checks of
+// the handler: a narrow token could otherwise be given the answer to a request
+// that only a broader one may make. The epoch does the same for tokens from
+// before and after a revocation.
+func (p *Principal) IdempotencyKey() string {
+	if p.Kind != KindSandbox {
+		return p.Key()
+	}
+	scopes := slices.Clone(p.Scopes)
+	slices.Sort(scopes)
+	return fmt.Sprintf("%s:%d:%q", p.Key(), p.TokenEpoch, slices.Compact(scopes))
 }
 
 func (p *Principal) Can(scope string) bool {
@@ -81,7 +108,7 @@ func HashKey(key string) string {
 	return fmt.Sprintf("%x", sum)
 }
 
-// ---- minimal HS256 JWT (no external deps; audience-bound per RFC 8707) ----
+// ---- sandbox tokens (audience-bound per RFC 8707) ----
 
 type Claims struct {
 	Issuer    string   `json:"iss"`
@@ -90,75 +117,64 @@ type Claims struct {
 	Scopes    []string `json:"scp"`
 	ExpiresAt int64    `json:"exp"`
 	IssuedAt  int64    `json:"iat"`
+	// Epoch is the sandbox's token_epoch at minting. Raising the sandbox's
+	// revokes every token minted before, so whoever accepts a token must compare
+	// the two. Tokens from before the claim existed read as 0, the initial epoch.
+	Epoch int64 `json:"epo,omitempty"`
 }
 
-func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+func sandboxAudience(sandboxID string) string { return "sandbox:" + sandboxID }
 
+// MintSandboxToken mints a token of epoch 0, for a subject whose tokens have
+// never been revoked.
 func MintSandboxToken(secret, issuer, sandboxID string, scopes []string, ttl time.Duration) (string, error) {
-	// An empty HMAC key produces tokens anyone can forge; every caller must
-	// supply a real secret (fail closed at the primitive, not just config).
-	if secret == "" {
-		return "", fmt.Errorf("auth: refusing to mint token under an empty secret")
-	}
-	now := time.Now()
-	cl := Claims{
-		Issuer: issuer, Subject: sandboxID,
-		Audience:  []string{"sandbox:" + sandboxID},
-		Scopes:    scopes,
-		IssuedAt:  now.Unix(),
-		ExpiresAt: now.Add(ttl).Unix(),
-	}
-	hdr := b64([]byte(`{"alg":"HS256","typ":"JWT"}`))
-	body, err := json.Marshal(cl)
-	if err != nil {
-		return "", err
-	}
-	payload := hdr + "." + b64(body)
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(payload))
-	return payload + "." + b64(mac.Sum(nil)), nil
+	return MintSandboxTokenUntil(secret, issuer, sandboxID, scopes, time.Now().Add(ttl))
 }
 
-func VerifySandboxToken(secret, token, sandboxID string) (*Claims, error) {
-	if secret == "" {
-		// Mirror of the mint-side guard: verification under an empty key
-		// would accept attacker-signed tokens.
-		return nil, ErrBadToken
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return nil, ErrBadToken
-	}
-	payload := parts[0] + "." + parts[1]
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return nil, ErrBadToken
-	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(payload))
-	if !hmac.Equal(sig, mac.Sum(nil)) {
-		return nil, ErrBadToken
-	}
-	body, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, ErrBadToken
-	}
+// MintSandboxTokenUntil is MintSandboxToken with an absolute expiry, so that a
+// token derived from another one can end at exactly the same moment.
+func MintSandboxTokenUntil(secret, issuer, sandboxID string, scopes []string, expires time.Time) (string, error) {
+	return MintSandboxTokenInEpoch(secret, issuer, sandboxID, 0, scopes, expires)
+}
+
+// MintSandboxTokenInEpoch mints a token that is good while the sandbox's
+// token_epoch is epoch.
+func MintSandboxTokenInEpoch(secret, issuer, sandboxID string, epoch int64, scopes []string, expires time.Time) (string, error) {
+	return mintJWT(secret, Claims{
+		Issuer: issuer, Subject: sandboxID,
+		Audience:  []string{sandboxAudience(sandboxID)},
+		Scopes:    scopes,
+		IssuedAt:  time.Now().Unix(),
+		ExpiresAt: expires.Unix(),
+		Epoch:     epoch,
+	})
+}
+
+// ParseSandboxToken verifies a token and reports which sandbox it is for. The
+// caller must check that the request is about that sandbox, and that the token's
+// epoch is still the sandbox's.
+func ParseSandboxToken(secret, token string) (*Claims, error) {
 	var cl Claims
-	if err := json.Unmarshal(body, &cl); err != nil {
-		return nil, ErrBadToken
+	if err := verifyJWT(secret, token, &cl); err != nil {
+		return nil, err
 	}
 	if time.Now().Unix() > cl.ExpiresAt {
 		return nil, ErrExpired
 	}
-	want := "sandbox:" + sandboxID
-	ok := false
-	for _, a := range cl.Audience {
-		if a == want {
-			ok = true
-		}
-	}
-	if !ok {
+	if cl.Subject == "" || !slices.Contains(cl.Audience, sandboxAudience(cl.Subject)) {
 		return nil, ErrWrongAudience
 	}
 	return &cl, nil
+}
+
+// VerifySandboxToken is ParseSandboxToken for a request about sandboxID.
+func VerifySandboxToken(secret, token, sandboxID string) (*Claims, error) {
+	cl, err := ParseSandboxToken(secret, token)
+	if err != nil {
+		return nil, err
+	}
+	if cl.Subject != sandboxID {
+		return nil, ErrWrongAudience
+	}
+	return cl, nil
 }

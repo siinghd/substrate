@@ -32,14 +32,14 @@ func buildShim(t *testing.T) string {
 
 func TestProcessDriverLifecycle(t *testing.T) {
 	shim := buildShim(t)
-	d := NewDriver(shim)
-
 	rootfs := t.TempDir()
+	d := NewDriver(shim, WithTemplateRoots(filepath.Dir(rootfs)))
 	os.MkdirAll(filepath.Join(rootfs, "workspace"), 0o755)
 	os.WriteFile(filepath.Join(rootfs, "workspace", "seed.txt"), []byte("planted"), 0o644)
 
 	spec := vmm.Spec{
 		ID:       "sb_proctest1",
+		WorkDir:  filepath.Join(t.TempDir(), "w"), // a used one would not get the image's files
 		Template: vmm.TemplateSpec{Name: "test", RootfsPath: rootfs, MemMiB: 512, VCPUs: 1},
 	}
 	m, err := d.Create(context.Background(), spec)

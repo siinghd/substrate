@@ -5,6 +5,7 @@
 package snapstore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,8 +23,8 @@ const DefaultChunkSize = 512 << 10 // 512KB, matching Lambda's documented design
 
 var (
 	ErrChunkMissing = errors.New("snapstore: chunk not in cache or origin")
-	// ErrCacheTooSmall is returned when a blob's own chunks exceed the whole
-	// cache budget, so it could never be held resident.
+	// ErrCacheTooSmall is returned when a blob does not fit the budget. Without
+	// an origin that includes the space other blobs' indexes already hold.
 	ErrCacheTooSmall = errors.New("snapstore: blob exceeds the chunk cache budget")
 )
 
@@ -42,6 +43,57 @@ type Index struct {
 	ChunkSize int        `json:"chunk_size"`
 	Chunks    []ChunkRef `json:"chunks"`
 	Hot       []int      `json:"hot"` // indices into Chunks, hottest first
+
+	// Remote means the origin confirmed it holds every chunk, so the local
+	// copies may be evicted.
+	Remote bool `json:"remote,omitempty"`
+}
+
+// validate rejects an index that could not have been written by this package.
+// Readers slice and allocate by these numbers.
+func (ix *Index) validate() error {
+	if !validID(ix.ID) {
+		return fmt.Errorf("invalid index id %q", ix.ID)
+	}
+	var total int64
+	for i, c := range ix.Chunks {
+		if c.Len <= 0 || c.Len > ix.ChunkSize {
+			return fmt.Errorf("index %s: chunk %d has length %d, chunk size is %d", ix.ID, i, c.Len, ix.ChunkSize)
+		}
+		if c.Hash != "" && !validHash(c.Hash) {
+			return fmt.Errorf("index %s: chunk %d has an invalid hash", ix.ID, i)
+		}
+		total += int64(c.Len)
+	}
+	if total != ix.TotalSize {
+		return fmt.Errorf("index %s: chunks add up to %d bytes, total_size is %d", ix.ID, total, ix.TotalSize)
+	}
+	for _, i := range ix.Hot {
+		if i < 0 || i >= len(ix.Chunks) {
+			return fmt.Errorf("index %s: hot chunk %d does not exist", ix.ID, i)
+		}
+	}
+	return nil
+}
+
+// hashes returns the distinct stored chunks of the index.
+func (ix *Index) hashes() map[string]bool {
+	set := map[string]bool{}
+	for _, c := range ix.Chunks {
+		if c.Hash != "" {
+			set[c.Hash] = true
+		}
+	}
+	return set
+}
+
+// validID accepts what is safe as a single path component.
+func validID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, "/\\\x00") && !strings.Contains(id, "..")
+}
+
+func validHash(h string) bool {
+	return len(h) == sha256.Size*2 && strings.Trim(h, "0123456789abcdef") == ""
 }
 
 // HotBytes returns how many bytes the eager-install hot set covers.
@@ -59,8 +111,13 @@ type ObjectStore interface {
 	Delete(ctx context.Context, key string) error
 }
 
-// Store is the node-local chunk cache with LRU eviction and optional
-// object-storage origin. Safe for concurrent use.
+// Store is the node-local chunk store with an optional object-storage origin.
+// Safe for concurrent use.
+//
+// With an origin it is a cache: chunks are uploaded as they are stored, and the
+// least recently used ones are evicted to stay within the budget. Without one the
+// local copy is the only copy, so a chunk that a saved index refers to is never
+// evicted and the budget is a hard limit on what can be stored.
 type Store struct {
 	mu        sync.Mutex
 	root      string
@@ -71,24 +128,19 @@ type Store struct {
 	items     map[string]*entry
 	origin    ObjectStore
 
-	// pins protects chunks from eviction while something still needs them.
-	//
-	// HONESTY NOTE: the corruption this was reported against is actually fixed
-	// by the budget check in PutBlob, not by the pins -- with the check removed
-	// but pins kept, the corruption still reproduces, and with the check kept
-	// but pins removed it does not, at any budget tested. The pins are
-	// defensive depth for when chunks start being LRU-tracked as they are
-	// written (today they are inserted only after the read loop, which is its
-	// own accounting gap: a multi-GB build writes to disk without curBytes
-	// knowing). Keeping them is cheap; claiming they carry the fix would not be
-	// true.
-	pins map[string]int
+	// pins counts the calls using a chunk right now, refs the saved indexes that
+	// contain it. indexes remembers what each index contributed to refs.
+	pins    map[string]int
+	refs    map[string]int
+	indexes map[string]map[string]bool
+
+	indexMu sync.Mutex // serialises index writes; taken before mu
 }
 
 type entry struct {
-	key  string
-	size int64
-	el   *element
+	size   int64
+	el     *element
+	remote bool // the origin has it too
 }
 
 type element struct {
@@ -135,6 +187,9 @@ func New(root string, maxCacheBytes int64, origin ObjectStore) (*Store, error) {
 		maxBytes:  maxCacheBytes,
 		items:     map[string]*entry{},
 		origin:    origin,
+		pins:      map[string]int{},
+		refs:      map[string]int{},
+		indexes:   map[string]map[string]bool{},
 	}
 	for _, d := range []string{s.chunksDir(), s.indexDir()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -142,6 +197,9 @@ func New(root string, maxCacheBytes int64, origin ObjectStore) (*Store, error) {
 		}
 	}
 	if err := s.rebuildLRU(); err != nil {
+		return nil, err
+	}
+	if err := s.loadRefs(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -167,18 +225,14 @@ func (s *Store) rebuildLRU() error {
 			_ = os.Remove(path)
 			return nil
 		}
-		if len(hash) != sha256.Size*2 || strings.TrimLeft(hash, "0123456789abcdef") != "" {
+		if !validHash(hash) {
 			// Not a chunk we can address, but it is still occupying the budget
 			// we are supposed to be managing. Count it so eviction reflects
 			// real disk usage instead of an optimistic fiction.
 			s.curBytes += info.Size()
 			return nil
 		}
-		e := &entry{key: hash, size: info.Size()}
-		s.lru.pushFront(&element{key: hash})
-		e.el = s.lru.head
-		s.items[hash] = e
-		s.curBytes += info.Size()
+		s.insertLocked(hash, info.Size(), false)
 		return nil
 	})
 }
@@ -187,134 +241,127 @@ func chunkPath(root, hash string) string {
 	return filepath.Join(root, "chunks", hash[:2], hash)
 }
 
-func (s *Store) has(hash string) bool {
-	_, ok := s.items[hash]
-	return ok
+// loadRefs learns from the saved indexes which chunks must be kept. An index that
+// cannot be read is an error: skipping it would expose its chunks to eviction.
+func (s *Store) loadRefs() error {
+	entries, err := os.ReadDir(s.indexDir())
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") { // left by a writer that died
+			if err := os.Remove(filepath.Join(s.indexDir(), e.Name())); err != nil {
+				return err
+			}
+			continue
+		}
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok {
+			continue
+		}
+		ix, err := s.LoadIndex(id)
+		if err != nil {
+			return fmt.Errorf("snapstore: index file %s: %w", filepath.Join(s.indexDir(), e.Name()), err)
+		}
+		s.indexes[id] = ix.hashes()
+		for h := range s.indexes[id] {
+			s.refs[h]++
+			if it := s.items[h]; it != nil && ix.Remote {
+				it.remote = true
+			}
+		}
+	}
+	return nil
 }
 
-// hasLocked is has() for callers already holding s.mu — and the ONLY safe
-// form when another goroutine may be mutating the index concurrently
-// (PutBlob's streaming dedup check). The unlocked has() must only be called
-// from sections that provably hold s.mu.
-func (s *Store) hasLocked(hash string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.has(hash)
-}
+// Functions named ...Locked need s.mu held.
 
-// dropLocked forgets a chunk we can no longer read. Callers must hold s.mu.
-func (s *Store) dropLocked(hash string) {
-	e, ok := s.items[hash]
-	if !ok {
+func (s *Store) insertLocked(hash string, size int64, remote bool) {
+	if e := s.items[hash]; e != nil {
+		e.remote = e.remote || remote
 		return
 	}
+	e := &entry{size: size, el: &element{key: hash}, remote: remote}
+	s.lru.pushFront(e.el)
+	s.items[hash] = e
+	s.curBytes += size
+}
+
+func (s *Store) removeLocked(hash string, e *entry) {
 	s.lru.remove(e.el)
 	delete(s.items, hash)
 	s.curBytes -= e.size
-	if s.curBytes < 0 {
-		s.curBytes = 0
+	_ = os.Remove(chunkPath(s.root, hash))
+}
+
+func releaseLocked(counts map[string]int, hash string) {
+	if counts[hash]--; counts[hash] <= 0 {
+		delete(counts, hash)
 	}
 }
 
-// pin / unpin mark chunks as in-use. Callers must hold s.mu.
-func (s *Store) pin(hash string) {
-	if s.pins == nil {
-		s.pins = map[string]int{}
-	}
-	s.pins[hash]++
-}
-
-func (s *Store) unpin(hash string) {
-	if n := s.pins[hash]; n > 1 {
-		s.pins[hash] = n - 1
-	} else {
-		delete(s.pins, hash)
-	}
-}
-
-// touch marks a chunk recently used and evicts the LRU tail while over budget.
+// evictLocked deletes the least recently used chunks until the budget is met.
 //
-// Pinned chunks are skipped, never deleted: eviction walks toward the head past
-// anything in use. If everything left is pinned the loop simply stops — being
-// over budget is a capacity problem, whereas deleting a chunk someone is still
-// assembling is silent data loss.
-func (s *Store) touch(hash string) {
-	if e, ok := s.items[hash]; ok {
-		s.lru.moveToFront(e.el)
-	}
-	s.evictLocked()
-}
-
+// It skips chunks in use and chunks whose only copy is here while an index needs
+// them. The budget can therefore stay exceeded: that is a capacity problem to
+// report, whereas deleting such a chunk is silent data loss.
 func (s *Store) evictLocked() {
-	cur := s.lru.tail
-	for s.curBytes > s.maxBytes && cur != nil {
-		victim := cur.key
-		prev := cur.prev
-		if _, held := s.pins[victim]; held {
-			cur = prev // in use; look further toward the head
-			continue
+	for cur := s.lru.tail; s.curBytes > s.maxBytes && cur != nil; {
+		hash, prev := cur.key, cur.prev
+		e := s.items[hash]
+		if s.pins[hash] == 0 && (e.remote || s.refs[hash] == 0) {
+			s.removeLocked(hash, e)
 		}
-		v, ok := s.items[victim]
-		if !ok {
-			cur = prev
-			continue
-		}
-		s.lru.remove(v.el)
-		delete(s.items, victim)
-		s.curBytes -= v.size
-		_ = os.Remove(chunkPath(s.root, victim))
 		cur = prev
 	}
 }
 
-// PutBlob chunks r, stores new chunks (dedup: existing hashes are skipped),
-// and returns the index. All-zero chunks are elided entirely.
+// PutBlob chunks r, stores the chunks it does not have yet and saves and returns
+// the index. All-zero chunks are elided entirely.
 //
-// Chunks stream to disk as they are read: the previous version buffered the
-// entire deduped blob in RAM before writing anything, so a multi-GB rootfs
-// upload spiked host memory by the full input size. Peak memory is now
-// O(chunkSize) regardless of blob size; disk writes still happen outside the
-// lock and concurrent writers are safe (content-addressed + unique tmp files).
+// It either fails or returns an index that can be read back. Memory use is one
+// chunk, whatever the size of the blob.
 func (s *Store) PutBlob(ctx context.Context, id string, r io.Reader) (*Index, error) {
-	ix := &Index{ID: id, ChunkSize: s.chunkSize}
+	if !validID(id) {
+		return nil, fmt.Errorf("invalid index id %q", id)
+	}
+	ix := &Index{ID: id, ChunkSize: s.chunkSize, Hot: []int{}, Remote: s.origin != nil}
 	buf := make([]byte, s.chunkSize)
-	var total int64
-	written := map[string]int64{} // chunks this call wrote: hash -> size
-	var pinnedHere []string
+	stored := map[string]bool{} // each distinct chunk is pinned until the index is saved
+	var storedBytes int64
 	defer func() {
 		s.mu.Lock()
-		for _, h := range pinnedHere {
-			s.unpin(h)
+		defer s.mu.Unlock()
+		for h := range stored {
+			releaseLocked(s.pins, h)
 		}
-		// Now that nothing is pinned by this call, bring the cache back within
-		// budget in the normal way.
 		s.evictLocked()
-		s.mu.Unlock()
 	}()
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		n, err := io.ReadFull(r, buf)
 		if n > 0 {
-			chunk := buf[:n]
-			total += int64(n)
-			if isZero(chunk) {
-				ix.Chunks = append(ix.Chunks, ChunkRef{Len: n})
-			} else {
-				sum := sha256.Sum256(chunk)
-				hash := hex.EncodeToString(sum[:])
-				ix.Chunks = append(ix.Chunks, ChunkRef{Hash: hash, Len: n})
-				if _, dup := written[hash]; !dup && !s.hasLocked(hash) {
-					if err := writeChunk(s.root, hash, chunk); err != nil {
-						return nil, err
+			chunk, ref := buf[:n], ChunkRef{Len: n}
+			if !isZero(chunk) {
+				ref.Hash = hashOf(chunk)
+				// Until warm runs record a better order, everything non-zero is
+				// hot, in blob order.
+				ix.Hot = append(ix.Hot, len(ix.Chunks))
+				if !stored[ref.Hash] {
+					if storedBytes += int64(n); storedBytes > s.maxBytes {
+						return nil, fmt.Errorf("%w: blob %s has more than %d bytes of distinct chunks",
+							ErrCacheTooSmall, id, s.maxBytes)
 					}
-					written[hash] = int64(n)
+					stored[ref.Hash] = true
+					if err := s.putChunk(ctx, ref.Hash, chunk); err != nil {
+						return nil, fmt.Errorf("store blob %s: %w", id, err)
+					}
 				}
-				// Pin every chunk this blob references -- including ones that
-				// already existed -- for as long as we are assembling it.
-				s.mu.Lock()
-				s.pin(hash)
-				s.mu.Unlock()
-				pinnedHere = append(pinnedHere, hash)
 			}
+			ix.Chunks = append(ix.Chunks, ref)
+			ix.TotalSize += int64(n)
 		}
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			break
@@ -323,51 +370,58 @@ func (s *Store) PutBlob(ctx context.Context, id string, r io.Reader) (*Index, er
 			return nil, err
 		}
 	}
-	ix.TotalSize = total
-
-	s.mu.Lock()
-	for hash, size := range written {
-		if s.has(hash) {
-			continue // lost a race; file already tracked
-		}
-		e := &entry{key: hash, size: size}
-		el := &element{key: hash}
-		s.lru.pushFront(el)
-		e.el = el
-		s.items[hash] = e
-		s.curBytes += size
-	}
-	// hot set defaults to everything non-zero, hottest-first = insertion order;
-	// warm-run fault recording refines this via RecordHotness.
-	ix.Hot = make([]int, 0, len(ix.Chunks))
-	for i := range ix.Chunks {
-		if ix.Chunks[i].Hash != "" {
-			ix.Hot = append(ix.Hot, i)
-		}
-	}
-	for _, i := range ix.Hot {
-		s.touch(ix.Chunks[i].Hash)
-	}
-	// A blob whose own chunks exceed the entire cache budget can never be held
-	// resident. Say so instead of returning an index whose chunks will be
-	// evicted the moment the pins drop.
-	var ownBytes int64
-	for _, c := range ix.Chunks {
-		if c.Hash != "" {
-			ownBytes += int64(c.Len)
-		}
-	}
-	overBudget := ownBytes > s.maxBytes
-	s.mu.Unlock()
-	if overBudget {
-		return nil, fmt.Errorf("%w: blob %s needs %d bytes of chunk cache but the budget is %d",
-			ErrCacheTooSmall, id, ownBytes, s.maxBytes)
-	}
-
 	if err := s.SaveIndex(ix); err != nil {
 		return nil, err
 	}
 	return ix, nil
+}
+
+// putChunk pins a chunk and makes sure it is stored, here and at the origin. The
+// caller releases the pin, also after an error.
+func (s *Store) putChunk(ctx context.Context, hash string, data []byte) error {
+	// Pinned in the same step as the lookup, or the chunk could be evicted
+	// between being found and being pinned.
+	s.mu.Lock()
+	s.pins[hash]++
+	e := s.items[hash]
+	remote := e != nil && e.remote
+	if e != nil {
+		s.lru.moveToFront(e.el)
+	}
+	s.mu.Unlock()
+
+	if e == nil {
+		if err := writeChunk(s.root, hash, data); err != nil {
+			return err
+		}
+	}
+	if s.origin != nil && !remote {
+		if err := s.origin.Put(ctx, originKey(hash), bytes.NewReader(data)); err != nil {
+			err = fmt.Errorf("upload chunk %s: %w", hash, err)
+			// The file is not needed, but must be accounted for to be evicted.
+			s.mu.Lock()
+			s.insertLocked(hash, int64(len(data)), false)
+			s.mu.Unlock()
+			return err
+		}
+		remote = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.insertLocked(hash, int64(len(data)), remote)
+	s.evictLocked()
+	if s.origin == nil && s.curBytes > s.maxBytes {
+		return fmt.Errorf("%w: other blobs hold the rest of the %d bytes, and there is no origin to move them to",
+			ErrCacheTooSmall, s.maxBytes)
+	}
+	return nil
+}
+
+func originKey(hash string) string { return "chunks/" + hash }
+
+func hashOf(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func writeChunk(root, hash string, data []byte) error {
@@ -375,46 +429,40 @@ func writeChunk(root, hash string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	// Unique temp file per writer: two concurrent PutBlobs storing the same
-	// new chunk used to share one `chunk.tmp` inode, so a concurrent
-	// truncate/rename could publish a half-written chunk under its
-	// content-addressed name — silent, permanent corruption of that chunk.
-	tmp, err := os.CreateTemp(filepath.Dir(p), hash+".*.tmp")
+	return writeFileDurably(p, data)
+}
+
+// writeFileDurably creates or replaces path so that, even across a power cut, it
+// holds either all of data or what it held before.
+func writeFileDurably(path string, data []byte) error {
+	// A unique temp file per writer: sharing one let a concurrent truncate
+	// publish a half-written chunk under its content-addressed name.
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+	defer os.Remove(tmp.Name()) // a no-op once renamed
+	_, err = tmp.Write(data)
+	if err == nil {
+		// The data must be on disk before the name is, or a power cut leaves a
+		// short file under a valid name.
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
-	// Flush the DATA before publishing the name. Without this, ext4's delayed
-	// allocation gives the classic rename-without-fsync outcome after a power
-	// cut: a zero-length or stale-block file sitting under a valid
-	// content-addressed name. rebuildLRU would then index it as a good chunk,
-	// ReadBlob would return a short blob with a nil error, and because the
-	// store is deduped, every template sharing that chunk inherits it.
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, p); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	// And flush the DIRECTORY, or the rename itself can be lost while the data
-	// survives -- leaving the chunk present only under its tmp name.
-	if dir, err := os.Open(filepath.Dir(p)); err == nil {
-		_ = dir.Sync()
-		dir.Close()
-	}
-	return nil
+	defer dir.Close()
+	return dir.Sync() // or the rename itself can be lost
 }
 
 func isZero(b []byte) bool {
@@ -426,37 +474,34 @@ func isZero(b []byte) bool {
 	return true
 }
 
-// ReadBlob reassembles the snapshot blob described by ix. Missing chunks are
-// fetched from origin (object storage) if configured.
-// WriteBlobTo streams a blob to w. Peak memory is ONE chunk, not the whole
-// blob: a 512MiB snapshot no longer needs 512MiB of heap (plus a transient
-// copy of every chunk) to be read back. Cached chunks are copied file→writer
-// with no intermediate buffer at all.
-//
-// Complexity: O(chunks) syscalls, O(chunkSize) memory — independent of blob
-// size. Zero-elided chunks cost no I/O.
+// WriteBlobTo streams a blob to w, fetching missing chunks from the origin. Memory
+// use is one chunk, whatever the size of the blob, and zero-elided chunks cost no
+// I/O. Every chunk is verified before any of it is written.
 func (s *Store) WriteBlobTo(ctx context.Context, ix *Index, w io.Writer) (int64, error) {
+	if err := ix.validate(); err != nil {
+		return 0, err
+	}
 	var written int64
 	var zeros []byte
-	for i, c := range ix.Chunks {
+	for _, c := range ix.Chunks {
 		if err := ctx.Err(); err != nil {
 			return written, err
 		}
+		var data []byte
 		if c.Hash == "" {
-			// Zero-elided: emit from one reusable buffer rather than
-			// allocating c.Len bytes per hole.
+			// One reusable buffer instead of an allocation per hole.
 			if len(zeros) < c.Len {
 				zeros = make([]byte, c.Len)
 			}
-			n, err := w.Write(zeros[:c.Len])
-			written += int64(n)
-			if err != nil {
+			data = zeros[:c.Len]
+		} else {
+			var err error
+			if data, err = s.getChunk(ctx, c); err != nil {
 				return written, err
 			}
-			continue
 		}
-		n, err := s.copyChunkTo(ctx, w, c.Hash, int64(i))
-		written += n
+		n, err := w.Write(data)
+		written += int64(n)
 		if err != nil {
 			return written, err
 		}
@@ -464,37 +509,12 @@ func (s *Store) WriteBlobTo(ctx context.Context, ix *Index, w io.Writer) (int64,
 	return written, nil
 }
 
-// copyChunkTo streams one chunk. The cached path avoids materialising it.
-func (s *Store) copyChunkTo(ctx context.Context, w io.Writer, hash string, idx int64) (int64, error) {
-	s.mu.Lock()
-	cached := s.has(hash)
-	s.mu.Unlock()
-	if cached {
-		f, err := os.Open(chunkPath(s.root, hash))
-		if err == nil {
-			defer f.Close()
-			n, cerr := io.Copy(w, f)
-			if cerr == nil {
-				s.mu.Lock()
-				s.touch(hash)
-				s.mu.Unlock()
-				return n, nil
-			}
-			return n, cerr
-		}
-	}
-	// Miss: fall back to the buffering path, which also populates the cache.
-	data, err := s.getChunk(ctx, hash, idx)
-	if err != nil {
-		return 0, err
-	}
-	n, werr := w.Write(data)
-	return int64(n), werr
-}
-
 // ReadBlob materialises a whole blob. Prefer WriteBlobTo on any path where the
 // blob can be large; this exists for callers that genuinely need one slice.
 func (s *Store) ReadBlob(ctx context.Context, ix *Index) ([]byte, error) {
+	if err := ix.validate(); err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 0, ix.TotalSize)
 	w := &sliceWriter{buf: buf}
 	if _, err := s.WriteBlobTo(ctx, ix, w); err != nil {
@@ -513,7 +533,15 @@ func (w *sliceWriter) Write(p []byte) (int, error) {
 }
 
 // ReadRange reads [offset, offset+length) without materializing the whole blob.
+// Like a file read, it returns less where the range passes the end.
 func (s *Store) ReadRange(ctx context.Context, ix *Index, offset, length int64) ([]byte, error) {
+	if err := ix.validate(); err != nil {
+		return nil, err
+	}
+	if offset < 0 {
+		return nil, fmt.Errorf("snapstore: negative offset %d", offset)
+	}
+	length = min(length, ix.TotalSize-offset)
 	if length <= 0 {
 		return nil, nil
 	}
@@ -533,7 +561,7 @@ func (s *Store) ReadRange(ctx context.Context, ix *Index, offset, length int64) 
 			if c.Hash == "" {
 				out = append(out, make([]byte, end-start)...)
 			} else {
-				data, err := s.getChunk(ctx, c.Hash, -1)
+				data, err := s.getChunk(ctx, c)
 				if err != nil {
 					return nil, err
 				}
@@ -548,63 +576,76 @@ func (s *Store) ReadRange(ctx context.Context, ix *Index, offset, length int64) 
 	return out, nil
 }
 
-func (s *Store) getChunk(ctx context.Context, hash string, _ int64) ([]byte, error) {
-	s.mu.Lock()
-	cached := s.has(hash)
-	s.mu.Unlock()
-
-	p := chunkPath(s.root, hash)
-	if cached {
-		data, err := os.ReadFile(p)
-		if err == nil {
-			s.mu.Lock()
-			s.touch(hash)
-			s.mu.Unlock()
-			return data, nil
-		}
-		// The index says we have it and the file does not exist (or cannot be
-		// read). Keeping the entry meant curBytes stayed charged for bytes that
-		// are not on disk, and the budget slowly filled with phantoms whose
-		// presence evicted real chunks.
+// getChunk returns a chunk's verified contents. A damaged local copy is replaced
+// from the origin, or reported as missing if there is none: the store is deduped,
+// so bad bytes would reach every blob that shares the chunk.
+func (s *Store) getChunk(ctx context.Context, c ChunkRef) ([]byte, error) {
+	data, err := s.readLocal(c)
+	if data != nil || err != nil && s.origin == nil {
+		return data, err
+	}
+	if s.origin == nil {
+		return nil, fmt.Errorf("%w: %s", ErrChunkMissing, c.Hash)
+	}
+	rc, err := s.origin.Get(ctx, originKey(c.Hash))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: origin: %w", ErrChunkMissing, c.Hash, err)
+	}
+	defer rc.Close()
+	// One byte more than expected is enough to tell that it is not the chunk.
+	data, err = io.ReadAll(io.LimitReader(rc, int64(c.Len)+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: origin: %w", ErrChunkMissing, c.Hash, err)
+	}
+	if !matches(c, data) {
+		return nil, fmt.Errorf("%w: origin returned content that does not match %s", ErrChunkMissing, c.Hash)
+	}
+	// Caching is best effort: the caller has its data either way. Only a chunk
+	// that reached the disk may count towards the budget.
+	if err := writeChunk(s.root, c.Hash, data); err == nil {
 		s.mu.Lock()
-		s.dropLocked(hash)
+		s.insertLocked(c.Hash, int64(len(data)), true)
+		s.evictLocked()
 		s.mu.Unlock()
 	}
-	if s.origin != nil {
-		rc, err := s.origin.Get(ctx, "chunks/"+hash)
-		if err == nil {
-			defer rc.Close()
-			data, err := io.ReadAll(rc)
-			if err == nil {
-				// The origin is not trusted to return what we asked for: this
-				// store is content-addressed, so verify before adopting the
-				// bytes under that name. A mismatch adopted here would poison
-				// every template that shares the chunk.
-				sum := sha256.Sum256(data)
-				if hex.EncodeToString(sum[:]) != hash {
-					return nil, fmt.Errorf("%w: origin returned content that does not match %s", ErrChunkMissing, hash)
-				}
-				// Only account for the chunk if it actually reached the disk.
-				// Charging curBytes for a failed write filled the budget with
-				// entries that could never be read, and eviction then deleted
-				// the real chunks to make room for them.
-				if werr := writeChunk(s.root, hash, data); werr == nil {
-					s.mu.Lock()
-					if !s.has(hash) {
-						e := &entry{key: hash, size: int64(len(data))}
-						el := &element{key: hash}
-						s.lru.pushFront(el)
-						e.el = el
-						s.items[hash] = e
-						s.curBytes += int64(len(data))
-					}
-					s.mu.Unlock()
-				}
-				return data, nil
-			}
-		}
+	return data, nil
+}
+
+func matches(c ChunkRef, data []byte) bool {
+	return len(data) == c.Len && hashOf(data) == c.Hash
+}
+
+// readLocal returns nil, nil if there is no usable local copy.
+func (s *Store) readLocal(c ChunkRef) ([]byte, error) {
+	s.mu.Lock()
+	e := s.items[c.Hash]
+	if e == nil {
+		s.mu.Unlock()
+		return nil, nil
 	}
-	return nil, fmt.Errorf("%w: %s", ErrChunkMissing, hash)
+	s.pins[c.Hash]++
+	s.lru.moveToFront(e.el)
+	s.mu.Unlock()
+
+	data, err := os.ReadFile(chunkPath(s.root, c.Hash))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	releaseLocked(s.pins, c.Hash)
+	switch {
+	case err == nil && matches(c, data):
+		return data, nil
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		// Possibly transient, such as too many open files. The chunk may be the
+		// only copy, so it is kept.
+		return nil, fmt.Errorf("read chunk %s: %w", c.Hash, err)
+	}
+	// Damaged or gone. Stop charging the budget for it, unless somebody has
+	// replaced it since.
+	if s.items[c.Hash] == e {
+		s.removeLocked(c.Hash, e)
+	}
+	return nil, nil
 }
 
 // PrefetchHot pulls the hot set into cache in hotness order (background path
@@ -616,9 +657,12 @@ func (s *Store) PrefetchHot(ctx context.Context, ix *Index) error {
 	if s.origin == nil {
 		return nil
 	}
+	if err := ix.validate(); err != nil {
+		return err
+	}
 	for _, i := range ix.Hot {
 		if c := ix.Chunks[i]; c.Hash != "" {
-			if _, err := s.getChunk(ctx, c.Hash, int64(i)); err != nil {
+			if _, err := s.getChunk(ctx, c); err != nil {
 				return err
 			}
 		}
@@ -645,26 +689,86 @@ func (s *Store) RecordHotness(ix *Index, faultOrder []int) error {
 	return s.SaveIndex(ix)
 }
 
+func (s *Store) indexPath(id string) string {
+	return filepath.Join(s.indexDir(), id+".json")
+}
+
+// SaveIndex durably creates or replaces an index. Its chunks are kept from then
+// on, and those only the previous version used become evictable.
 func (s *Store) SaveIndex(ix *Index) error {
+	if err := ix.validate(); err != nil {
+		return err
+	}
 	b, err := json.Marshal(ix)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.indexDir(), ix.ID+".json"), b, 0o644)
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	// Reference the new chunks before the index appears, and release the old
+	// ones only after, so that no saved index is ever unprotected.
+	hashes := ix.hashes()
+	s.mu.Lock()
+	for h := range hashes {
+		s.refs[h]++
+	}
+	s.mu.Unlock()
+
+	err = writeFileDurably(s.indexPath(ix.ID), b)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stale := s.indexes[ix.ID]
+	if err != nil {
+		stale = hashes
+	} else {
+		s.indexes[ix.ID] = hashes
+	}
+	for h := range stale {
+		releaseLocked(s.refs, h)
+	}
+	return err
+}
+
+// DeleteIndex removes a blob's index and frees the chunks nothing else uses. It
+// succeeds if there is no such index.
+func (s *Store) DeleteIndex(id string) error {
+	if !validID(id) {
+		return fmt.Errorf("invalid index id %q", id)
+	}
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	if err := os.Remove(s.indexPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for h := range s.indexes[id] {
+		releaseLocked(s.refs, h)
+	}
+	delete(s.indexes, id)
+	s.evictLocked()
+	return nil
 }
 
 func (s *Store) LoadIndex(id string) (*Index, error) {
 	// Index ids become path components; only platform-generated shapes are
 	// honored, so a hostile id can't traverse out of the index dir.
-	if len(id) == 0 || strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") {
+	if !validID(id) {
 		return nil, fmt.Errorf("invalid index id %q", id)
 	}
-	b, err := os.ReadFile(filepath.Join(s.indexDir(), id+".json"))
+	b, err := os.ReadFile(s.indexPath(id))
 	if err != nil {
 		return nil, mapOsErr(err)
 	}
 	var ix Index
 	if err := json.Unmarshal(b, &ix); err != nil {
+		return nil, err
+	}
+	if ix.ID != id {
+		return nil, fmt.Errorf("index %s says it is %q", id, ix.ID)
+	}
+	if err := ix.validate(); err != nil {
 		return nil, err
 	}
 	return &ix, nil

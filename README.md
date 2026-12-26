@@ -1,69 +1,103 @@
 # Substrate — multi-tenant micro-VM sandbox platform
 
-Architecture and **working implementation** of a platform that lets customers
-programmatically create, run, pause, and destroy isolated compute sandboxes
-(512MB–1GB) for their end users. Open-core + hosted service.
+A platform that lets customers programmatically create, run, pause, and destroy
+isolated compute sandboxes for their end users: a node agent, a control plane for
+several nodes, guest agents, SDKs, a CLI and an MCP server. Open-core + hosted
+service; the hosted part does not exist yet.
 
 > [!WARNING]
-> **This project is in active development and is not production-ready.**
-> APIs, configuration, on-disk formats, and the wire protocol may change
-> without notice, and the security hardening is still in progress. Do not run
-> it with untrusted workloads or real customer data yet. Use at your own risk.
+> **Not production-proven.** No production use is known, no outsider has
+> reviewed its security, and before 1.0 any release may break compatibility. How
+> far each isolation tier has been tested differs a lot:
+>
+> | tier | status |
+> |---|---|
+> | `kernel` (gVisor) | The one to use. Its driver and network rules pass their tests with real sandboxes on one arm64 Linux machine. A complete node, installed as documented, ran **once**, by hand on that machine and without systemd. It has not been tested under its systemd unit, nor on amd64. |
+> | `hv` (Firecracker) | **Experimental. Has never started a real microVM**, only test doubles. `noded` refuses it unless you acknowledge that in the config. |
+> | `process` | Development only. **No isolation at all.** The whole stack is tested end to end on it. |
+>
+> [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) lists everything that is untested or
+> missing. Read it before you run code from strangers.
 
 > "Substrate" is a working codename only.
 
 ## Status
 
-The plan's Phase 0–2 build sequence is implemented and tested:
-
-- **Isolation**: Firecracker driver behind a `VMDriver` interface (jailer,
-  GA snapshots, VMGenID uniqueness protocol on every restore), plus an
-  explicitly-labeled `process` tier so the whole stack runs on KVM-less boxes.
-  gVisor `kernel` tier implemented (`driver.name: gvisor`) for hosts without
-  KVM — real isolation via a userspace kernel, sub-second starts, no pause yet.
-- **Cold start**: restore path implemented end-to-end (snapshot load → vsock
-  handshake → RESEED → ports announce); latency targets (p50 ≤300ms) are
-  enforced by `bench/phase0` on KVM hardware.
-- **Density machinery**: 512KB content-addressed chunk store with zero-page
-  elision + hotness index + LRU cache; measured-resident packing inputs.
-- **Networking**: per-sandbox netns/tap with routed /32s from RFC6598 blocks;
-  nftables with the IMDS drop as rule #1; per-tap egress chains.
-- **Control plane**: Postgres cells, node enrollment + dial-out heartbeats,
-  bin-packing scheduler with snapshot-cache affinity and BYO org isolation.
-- **API**: full v1 REST surface with mandatory idempotency keys, SSE exec
-  streams, sandbox-scoped JWTs for end-user agents, events ledger, usage API.
-- **Ecosystem**: Python/TypeScript/Go SDKs, `subctl` CLI, stateless MCP server
-  conforming to the 2026-07-28 spec.
+- **Isolation**: a `VMDriver` interface with three drivers, and no silent fallback
+  from one to another. gVisor needs no KVM; it
+  pauses sandboxes to disk and resumes them with their processes, also over a restart
+  of the node, but takes no snapshots. The
+  Firecracker driver has jailer, pause, snapshots, and a protocol that gives every
+  restored guest a new identity, all of it unvalidated.
+- **Networking**: a namespace, a /30 and nftables rules per sandbox. Cloud metadata,
+  private networks, the host and outbound mail are blocked. Bandwidth limits, egress
+  allowlist by address, monthly egress quotas.
+- **Node**: one binary with a REST API, preview URLs, SQLite, verified backups with
+  a restore command, usage metering, plans and invoices. No payment processor.
+- **Control plane**: the cell, on Postgres. Nodes join with one-time tokens and
+  mutual TLS. It fills one node before it uses the next, and keeps the machines of one
+  customer apart. One region; nodes behind NAT are not supported.
+- **API**: idempotent mutations, resumable output streams, tokens limited to one
+  sandbox, an audit log. [`docs/openapi.yaml`](docs/openapi.yaml) is checked against
+  the code.
+- **Clients**: Python, TypeScript and Go SDKs, `subctl`, and an MCP server with 12
+  tools. All five run against a real node in `make conformance`.
 
 ## Contents
 
 | File | What it is |
 |---|---|
 | [`substrate-plan.md`](substrate-plan.md) | The architecture plan (~13k words): decisions, prior art, isolation, density/cold-start, networking, control plane, agent API, security, open-core split, build sequence, risk register, bibliography. |
-| [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | What is built, repo layout, quickstart, test matrix, deliberate deviations. |
-| [`docs/OPERATING.md`](docs/OPERATING.md) | Running it as a service: tenant onboarding, abuse response, backups, billing, and what is still your decision. |
+| [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) | **Start here as an operator**: install, image, tenant, sandbox, preview, backup, restore, upgrade, rollback. |
+| [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | What was never tested, what does not work, what is missing. |
+| [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | What is built, repo layout, development quickstart, tests, deviations from the plan. |
+| [`docs/INSTALL.md`](docs/INSTALL.md) | Installing a node in detail: installer, firewall, DNS, TLS, smoke test, `hv` tier. |
+| [`docs/TEMPLATES.md`](docs/TEMPLATES.md) | Turning a container image into something sandboxes can run. |
+| [`docs/CELL.md`](docs/CELL.md) | Several nodes behind one control plane. |
+| [`docs/OPERATING.md`](docs/OPERATING.md) | Running it as a service: tenants, abuse, quotas, previews, backups, restore, upgrades, billing, and what is still your decision. |
 | [`docs/ACCEPTABLE-USE.md`](docs/ACCEPTABLE-USE.md) | AUP draft — a starting point for legal review, not legal advice. |
-| [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every config key, its default, what it does — plus which keys are declared but inert, and the env-var overrides. |
-| [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Every metric exposed, what it answers, what to alert on, and the one place the persisted ledger is knowingly weaker than Prometheus. |
+| [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every config key, its default, what it does, and the environment overrides. |
+| [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Every metric, what it answers, and what to do about each alert. |
 | [`docs/protocol.md`](docs/protocol.md) | SGP/1 — the host↔agent wire protocol, both transports, and agent authentication. |
 | [`docs/KVM-AVAILABILITY.md`](docs/KVM-AVAILABILITY.md) | How to tell whether a host can do hardware virt, and what to run when it cannot. |
 | [`docs/openapi.yaml`](docs/openapi.yaml) | OpenAPI 3.1 spec of the public v1 surface. |
+| [`SECURITY.md`](SECURITY.md) | How to report a vulnerability, and what counts as one. |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed, and what an upgrade needs. |
 | [`research/`](research/) | Six research passes behind the plan (Firecracker, runtimes, economics, competitors, snapshots/side-channels, agent APIs). |
 
-## Headline positions
+## Design goals
 
-- **Isolation:** Firecracker primary behind a `VMDriver` interface; tier never silently downgraded. gVisor `kernel` tier for hosts without `/dev/kvm` — shared read-only template, size-capped per-sandbox overlay, authenticated agent.
-- **Cold start:** p50 ≤300ms / p99 ≤1s (create-from-template and local resume); object-storage resume p50 ≤3s — measured by `bench/phase0`, not vibes.
-- **Density:** 2,000 resident sandboxes per 1TB bare-metal host (~$0.47/resident-sandbox-month); paused = 0 RAM.
-- **Security:** IMDS structurally unreachable (4 layers); no KSM ever; core-scheduling cookies; snapshot hygiene as a security control (§7.4).
-- **Open-core:** Apache-2.0 engine (`noded --standalone`, `guestd`, SDKs, MCP server); hosted = multi-cell control plane, gateway fleet, build farm.
+From the plan. **These are targets, not measurements**, unless it says otherwise.
+
+- **Isolation:** Firecracker first, gVisor for hosts without `/dev/kvm`; the tier is
+  never silently downgraded.
+- **Cold start:** median at most 300 ms, 99th percentile at most 1 s. Measured in
+  development, for the gVisor driver alone, over 15 starts on a shared machine: median
+  84 ms, 95th percentile 93 ms. `bench/phase0` measures Firecracker, and needs KVM.
+- **Density:** 2,000 resident sandboxes per 1 TB host. Never measured. Paused sandboxes
+  use no memory.
+- **Security:** no path to cloud metadata; snapshot hygiene as a security control
+  (§7.4 of the plan). Core scheduling is planned and not built.
+- **Open-core:** Apache-2.0 engine (`noded`, the cell, `guestd`, SDKs, MCP server);
+  a hosted service on top would add several cells, a gateway fleet and a build farm.
 
 ## Quickstart
 
-See [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md). Short version:
+In a checkout; a release archive holds only what a node or cell needs.
+Go 1.26.12 and `jq`, no root, no KVM. **No isolation either**: sandboxes are ordinary
+processes of your user.
 
 ```sh
-make build guestd
-SUBSTRATE_INSECURE_DEV=1 SUBSTRATE_API_KEY=sk_dev noded   # standalone mode
-subctl sandboxes create --template demo
+make dev                                      # a node on 127.0.0.1:8080
 ```
+
+In another terminal:
+
+```sh
+export SUBSTRATE_URL=http://127.0.0.1:8080 SUBSTRATE_KEY=sk_dev
+SB=$(./bin/subctl sandboxes create --template demo | jq -r .id)
+./bin/subctl exec "$SB" -- sh -c 'echo hello from $(pwd)'
+```
+
+To run code you do not trust, follow
+[`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md) instead.

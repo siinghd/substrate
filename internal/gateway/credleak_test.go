@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,9 +13,11 @@ import (
 
 type fixedResolver struct{ r *Route }
 
-func (f fixedResolver) Resolve(_ context.Context, _ string, _ int) (*Route, bool) {
-	return f.r, f.r != nil
+func (f fixedResolver) Resolve(_ context.Context, _ string, _ int) (*Route, error) {
+	return f.r, nil
 }
+
+func (fixedResolver) StillAssigned(string, string) bool { return true }
 
 // TestGatewayStripsCallerCredentials: everything behind a preview URL is
 // arbitrary end-user code. The gateway consumes the caller's credential to
@@ -42,18 +45,14 @@ func TestGatewayStripsCallerCredentials(t *testing.T) {
 	}{
 		{"authorization header", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+tok) }},
 		{"x-sandbox-token header", func(r *http.Request) { r.Header.Set("X-Sandbox-Token", tok) }},
-		{"query parameter", func(r *http.Request) {
-			q := r.URL.Query()
-			q.Set("sandbox_token", tok)
-			r.URL.RawQuery = q.Encode()
-		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest("GET", "http://8080-sb_0123456789abc.run.localhost/app?a=1", nil)
+			req := httptest.NewRequest("GET", "http://8080-sb_0123456789abc.run.localhost/app?a=1&sandbox%5Ftoken="+tok, nil)
 			req.Host = "8080-sb_0123456789abc.run.localhost"
 			// A caller may also be carrying an unrelated org key.
 			req.Header.Set("Proxy-Authorization", "Bearer sk_live_org_key")
 			req.Header.Set("X-Forwarded-For", "10.0.0.1, 10.0.0.2")
+			req.Header.Set("Referer", "http://8080-sb_0123456789abc.run.localhost/?keep=1&sandbox_token="+tok)
 			tc.set(req)
 
 			rec := httptest.NewRecorder()
@@ -71,6 +70,9 @@ func TestGatewayStripsCallerCredentials(t *testing.T) {
 			}
 			if strings.Contains(gotURL, "sandbox_token") || strings.Contains(gotURL, tok) {
 				t.Errorf("guest received the token in the URL: %q", gotURL)
+			}
+			if ref := h.Get("Referer"); strings.Contains(ref, tok) || !strings.Contains(ref, "keep=1") {
+				t.Errorf("guest received Referer %q", ref)
 			}
 			if u, err := url.Parse(gotURL); err == nil && u.Query().Get("a") != "1" {
 				t.Errorf("stripping the token also dropped the caller's own query: %q", gotURL)
@@ -112,23 +114,40 @@ func TestGatewayPublicRouteAlsoStrips(t *testing.T) {
 // mutableResolver lets a test change the route between requests, the way the
 // control plane does when a port is closed or flipped private.
 type mutableResolver struct {
-	mu sync.Mutex
-	r  *Route
+	mu    sync.Mutex
+	r     *Route
+	err   error // returned instead of r: the control plane is down
+	moved bool  // the sandbox no longer has the address in its routes
 }
 
-func (m *mutableResolver) Resolve(context.Context, string, int) (*Route, bool) {
+func (m *mutableResolver) Resolve(context.Context, string, int) (*Route, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.err != nil {
+		return nil, m.err
+	}
 	if m.r == nil {
-		return nil, false
+		return nil, ErrNoRoute
 	}
 	cp := *m.r
-	return &cp, true
+	return &cp, nil
+}
+
+func (m *mutableResolver) StillAssigned(string, string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.moved
 }
 
 func (m *mutableResolver) set(r *Route) {
 	m.mu.Lock()
 	m.r = r
+	m.mu.Unlock()
+}
+
+func (m *mutableResolver) fail(err error) {
+	m.mu.Lock()
+	m.err = err
 	m.mu.Unlock()
 }
 
@@ -169,8 +188,8 @@ func TestGatewayDoesNotCacheAuthorization(t *testing.T) {
 
 	// Closing the port entirely must stop it serving immediately.
 	res.set(nil)
-	if code := get(); code == 200 {
-		t.Fatal("closed port still served from cache")
+	if code := get(); code != 404 {
+		t.Fatalf("closed port answered %d, want 404", code)
 	}
 }
 
@@ -199,7 +218,7 @@ func TestGatewayCachedTargetSurvivesResolverOutageOnlyWhenPublic(t *testing.T) {
 	if code := do(g); code != 200 {
 		t.Fatalf("warm-up: %d", code)
 	}
-	res.set(nil)
+	res.fail(errors.New("store is down"))
 	if code := do(g); code != 200 {
 		t.Fatalf("public route did not survive a resolver outage: %d", code)
 	}
@@ -216,7 +235,7 @@ func TestGatewayCachedTargetSurvivesResolverOutageOnlyWhenPublic(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("warm-up private: %d", rec.Code)
 	}
-	res2.set(nil)
+	res2.fail(errors.New("store is down"))
 	rec = httptest.NewRecorder()
 	req2 := httptest.NewRequest("GET", "http://8080-sb_0123456789abc.run.localhost/", nil)
 	req2.Host = "8080-sb_0123456789abc.run.localhost"

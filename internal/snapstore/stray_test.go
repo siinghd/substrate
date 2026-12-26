@@ -42,9 +42,7 @@ func TestRebuildLRUIgnoresStrayFiles(t *testing.T) {
 			t.Fatalf("non-chunk %q entered the index", k)
 		}
 	}
-	for hash := range s2.items { // eviction churn: the old panic site
-		s2.touch(hash)
-	}
+	s2.evictLocked() // the old panic site
 	s2.mu.Unlock()
 	if n == 0 {
 		t.Fatal("valid chunks were dropped from the index")

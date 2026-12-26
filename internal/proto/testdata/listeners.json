@@ -1,0 +1,92 @@
+[
+ {
+  "name": "ipv4 any address",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": [
+   8080
+  ]
+ },
+ {
+  "name": "ipv4 127.0.0.1",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:2329 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "ipv4 127.0.0.53",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 3500007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "ipv4 127.1.2.3",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0302017F:232A 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "ipv4 10.0.0.127 is not loopback",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 7F00000A:232B 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": [
+   9003
+  ]
+ },
+ {
+  "name": "ipv6 any address",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000000000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": [
+   443
+  ]
+ },
+ {
+  "name": "ipv6 ::1",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000001000000:232C 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "ipv6 mapped 127.0.0.1",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000FFFF00000100007F:232D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "ipv6 mapped 127.0.0.2, lower case",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000ffff00000200007f:232E 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "ipv6 mapped 10.0.0.1",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000FFFF00000100000A:232F 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": [
+   9007
+  ]
+ },
+ {
+  "name": "ipv6 address ending in 7F is not loopback",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: B80D012000000000000000000100007F:2330 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": [
+   9008
+  ]
+ },
+ {
+  "name": "established connection",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:1F90 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "port zero",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:0000 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1\n",
+  "ports": []
+ },
+ {
+  "name": "header only",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+  "ports": []
+ },
+ {
+  "name": "empty",
+  "table": "",
+  "ports": []
+ },
+ {
+  "name": "truncated row",
+  "table": "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:1F90\n",
+  "ports": []
+ }
+]

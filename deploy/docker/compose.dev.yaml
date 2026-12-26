@@ -1,0 +1,98 @@
+# Postgres, one cell and one node on this machine, to try Substrate out:
+#   docker compose -f deploy/docker/compose.dev.yaml up --build
+#
+# The node waits until it is given a token to join the cell with. Get one from
+#   SUBSTRATE_URL=http://127.0.0.1:8090 \
+#   SUBSTRATE_ADMIN_KEY=ak_dev_only_dev_only_dev_only_dev_only \
+#     subctl admin enroll-tokens create --shared --quiet
+# and run the first command again with SUBSTRATE_ENROLL_TOKEN set to it. `make bin`
+# builds subctl, as bin/subctl.
+#
+# NOT FOR PRODUCTION. The secrets below are public, traffic is plaintext, and
+# the node's process tier does not isolate sandboxes. Only loopback is published.
+name: substrate-dev
+
+x-secrets: &secrets
+  SUBSTRATE_INSECURE_DEV: "1"
+  SUBSTRATE_JWT_SECRET: dev-only-jwt-secret-dev-only-jwt-secret
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    environment:
+      POSTGRES_PASSWORD: dev-only
+      POSTGRES_DB: substrate
+    healthcheck:
+      # The TCP check waits out the restart that ends first-time setup.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 2s
+      retries: 30
+    networks: [substrate]
+
+  cell:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.cell
+    environment:
+      <<: *secrets
+      SUBSTRATE_DB_URL: postgres://postgres:dev-only@postgres:5432/substrate?sslmode=disable
+      SUBSTRATE_NODE_SECRET: dev-only-node-secret-dev-only-node-secret
+      SUBSTRATE_ADMIN_KEY: ak_dev_only_dev_only_dev_only_dev_only
+      SUBSTRATE_API_KEY: sk_dev
+    configs:
+      - {source: cell, target: /etc/substrate/cell.yaml}
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: on-failure
+    ports: ["127.0.0.1:8090:8090"]
+    networks: [substrate]
+
+  node:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.node-dev
+    environment:
+      <<: *secrets
+      SUBSTRATE_CELL_URL: http://cell:8090
+      SUBSTRATE_ADMIN_KEY: ak_dev_only_node_dev_only_node_dev_only
+      SUBSTRATE_ENROLL_TOKEN: ${SUBSTRATE_ENROLL_TOKEN:-}
+    configs:
+      - {source: node, target: /etc/substrate/noded.yaml}
+    depends_on: [cell]
+    restart: on-failure
+    networks:
+      substrate:
+        # The cell only accepts a literal address from a node.
+        ipv4_address: 172.30.77.10
+
+configs:
+  cell:
+    content: |
+      mode: cell
+      cell:
+        listen_http: 0.0.0.0:8090
+        allow_plaintext_dev: true
+        backup_enabled: false
+        default_isolation: process
+  node:
+    content: |
+      mode: node
+      node:
+        advertise_addr: 172.30.77.10:8080
+        mem_total_mib: 4096
+      api:
+        listen: 0.0.0.0:8080
+      gateway:
+        enabled: false
+      driver:
+        name: process
+        allow_process: true
+      backup:
+        enabled: false
+      cell:
+        allow_plaintext_dev: true
+
+networks:
+  substrate:
+    ipam:
+      config: [{subnet: 172.30.77.0/24}]

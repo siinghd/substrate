@@ -2,86 +2,102 @@ openapi: 3.1.0
 info:
   title: Substrate API
   version: "1.0"
+  license: { name: Apache-2.0, identifier: Apache-2.0 }
   description: |
     Multi-tenant micro-VM sandbox platform. REST/JSON with SSE for streams.
-    Every mutating request from an API-key principal requires an Idempotency-Key
-    header; replays within 24h return the original response (exec replay returns
-    the same exec handle). Sandbox-scoped JWTs authenticate end-user agents;
-    their audience is exactly one sandbox_id.
+
+    **Idempotency.** Every mutating request made with an organisation or project
+    key needs an `Idempotency-Key` header. Generate one random key per logical
+    operation and reuse it only when retrying that operation. A successful
+    response is replayed for 24 hours with `Idempotent-Replayed: true`; an exec
+    replay returns the same exec. Reusing a key with a different body is a 422
+    `idempotency_key_reused`. While the first request is still running a retry
+    gets 409 `idempotency_in_progress` with `Retry-After`.
+
+    **Paging.** Lists return the newest rows first. When there are more rows the
+    response has `next_cursor`; pass it back unchanged as `cursor`. It is absent
+    on the last page.
+
+    **Errors.** Every error is an `Error` object. Branch on `code`, not on
+    `message`.
 servers:
   - url: http://localhost:8080
 security:
   - bearerAuth: []
-components:
-  securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
-      description: "Org/project API key (sk_/pk_) or sandbox-scoped JWT"
-  schemas:
-    Error:
-      type: object
-      properties:
-        code: { type: string }
-        message: { type: string }
-        fix: { type: string, description: "Actionable hint per the tool-writing guidance" }
-    Sandbox:
-      type: object
-      properties:
-        id: { type: string, example: sb_476f8zandmyta9h3z7m2a }
-        template_id: { type: string }
-        external_user_id: { type: string }
-        state:
-          type: string
-          enum: [creating, running, paused, archived, destroying, destroyed, error]
-        isolation:
-          type: string
-          enum: [hv, kernel, process]
-          description: "Never silently downgraded (plan §2.4)"
-        mem_mib: { type: integer }
-        vcpus: { type: integer }
-        ttl_idle_secs: { type: integer }
-        created_at: { type: string, format: date-time }
-        started_at: { type: string, format: date-time }
-        error: { type: string }
-    Exec:
-      type: object
-      properties:
-        id: { type: string }
-        sandbox_id: { type: string }
-        argv: { type: array, items: { type: string } }
-        state: { type: string, enum: [running, exited, killed, error] }
-        exit_code: { type: integer }
-        created_at: { type: string, format: date-time }
-        finished_at: { type: string, format: date-time }
+tags:
+  - { name: sandboxes, description: Lifecycle of sandboxes }
+  - { name: execs, description: Processes inside a sandbox }
+  - { name: files, description: Files inside a sandbox }
+  - { name: ports, description: Preview URLs }
+  - { name: templates, description: What sandboxes are created from }
+  - { name: account, description: "Usage, billing, events and keys of your own organisation" }
+  - { name: admin, description: "Operator surface. It needs the admin key; any other credential gets 404" }
+  - { name: health, description: Probes }
+  - { name: cell, description: Served by the control plane only }
 paths:
+  /livez:
+    get:
+      operationId: livez
+      tags: [health]
+      summary: The process is up
+      security: []
+      responses:
+        "200": { $ref: "#/components/responses/Alive" }
   /healthz:
     get:
+      operationId: healthz
+      tags: [health]
+      summary: Older name of /livez
       security: []
-      responses: { "200": { description: OK } }
+      responses:
+        "200": { $ref: "#/components/responses/Alive" }
+  /readyz:
+    get:
+      operationId: readyz
+      tags: [health]
+      summary: The node can take new work
+      description: >-
+        Fails while the store is not writable, the isolation driver is not
+        usable, or the node is shutting down. The outcome of each check is
+        included only when the request carries the admin key.
+      security: []
+      responses:
+        "200": { description: Ready, content: { application/json: { schema: { $ref: "#/components/schemas/Readiness" } } } }
+        "503": { description: Not ready, content: { application/json: { schema: { $ref: "#/components/schemas/Readiness" } } } }
   /v1/sandboxes:
     post:
-      summary: Create a sandbox (waits for running up to 10s, else 202)
+      operationId: createSandbox
+      tags: [sandboxes]
+      summary: Create a sandbox
+      description: Waits up to 10 seconds for it to run, then answers 202 while it is still starting.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
+              description: One of template_id and template_name is required.
               properties:
                 template_id: { type: string }
                 template_name: { type: string }
-                project_id: { type: string }
-                external_user_id: { type: string }
+                project_id: { type: string, description: Needed with an organisation key when the organisation has several projects }
+                external_user_id: { type: string, maxLength: 256, description: "Your own id for the end user, for quotas and usage" }
                 env: { type: object, additionalProperties: { type: string } }
+                isolation:
+                  allOf: [{ $ref: "#/components/schemas/Isolation" }]
+                  description: >-
+                    The tier you require. A node that cannot provide it refuses
+                    with 409 isolation_unavailable; it never substitutes another.
+                region: { type: string, description: Placement hint. Used by the control plane only }
                 mem_mib:
                   type: integer
                   minimum: 0
                   description: >-
                     0 or omitted uses the template's value. The upper bound is
                     the operator's limits.max_mem_mib (default 16384); exceeding
-                    it is a 400 naming the field. Negative is rejected.
+                    it is a 400 naming the field.
                 vcpus:
                   type: integer
                   minimum: 0
@@ -92,73 +108,127 @@ paths:
                   type: integer
                   minimum: 0
                   description: >-
-                    Pause after this much inactivity. 0 or omitted takes the
-                    operator's limits.default_idle_pause_secs -- it does NOT
+                    Reclaim after this much inactivity. 0 or omitted takes the
+                    operator's limits.default_idle_pause_secs; it does NOT
                     disable reclaim. Bounded by limits.max_ttl_absolute_secs.
                 ttl_absolute_secs:
                   type: integer
                   minimum: 0
                   description: >-
-                    Destroy this long after creation, enforced even while
-                    paused. 0 means no absolute deadline. Bounded by
-                    limits.max_ttl_absolute_secs (default 2592000 = 30 days).
+                    Destroy this long after creation, even while paused. Bounded by
+                    limits.max_ttl_absolute_secs (default 2592000 = 30 days). 0 or
+                    omitted means no absolute deadline on nodes that can pause
+                    (isolation kernel and hv). Elsewhere the idle deadline cannot free the
+                    memory, so that upper bound applies instead. The response
+                    shows the value in force.
       responses:
-        "201": { description: Running, content: { application/json: { schema: { $ref: "#/components/schemas/Sandbox" } } } }
+        "201": { description: "Running, or failed to start: check state", content: { application/json: { schema: { $ref: "#/components/schemas/Sandbox" } } } }
         "202": { description: Still starting, content: { application/json: { schema: { $ref: "#/components/schemas/Sandbox" } } } }
-        "400":
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402":
           description: >-
-            Invalid request. Includes resource-limit rejections, where `message`
-            names the offending field and its ceiling and `fix` names the
-            operator key that raises it. Also returned when a request omits a
-            required Idempotency-Key.
+            quota_exceeded for a sandbox limit, or egress_quota_exceeded when the
+            organisation has used up its monthly egress.
           content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
-        "402": { description: Quota exceeded }
+        "403":
+          description: org_suspended, or the credential may not create sandboxes.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: isolation_unavailable or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
     get:
-      summary: List sandboxes (project/org scoped by credential)
+      operationId: listSandboxes
+      tags: [sandboxes]
+      summary: List sandboxes
       parameters:
         - { name: external_user_id, in: query, schema: { type: string } }
-        - { name: state, in: query, schema: { type: string } }
-        - { name: limit, in: query, schema: { type: integer, default: 100 } }
+        - { name: state, in: query, schema: { $ref: "#/components/schemas/SandboxState" } }
+        - $ref: "#/components/parameters/ProjectFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
-          description: OK
+          description: One page
           content:
             application/json:
               schema:
                 type: object
+                required: [sandboxes]
                 properties:
                   sandboxes: { type: array, items: { $ref: "#/components/schemas/Sandbox" } }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
   /v1/sandboxes/{id}:
     parameters:
       - $ref: "#/components/parameters/SandboxID"
     get:
-      summary: Get sandbox state
+      operationId: getSandbox
+      tags: [sandboxes]
+      summary: Get a sandbox
       responses:
-        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Sandbox" } } } }
-        "404": { description: Not found }
+        "200": { $ref: "#/components/responses/Sandbox" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
     delete:
-      summary: Destroy a sandbox
+      operationId: destroySandbox
+      tags: [sandboxes]
+      summary: Destroy a sandbox and its disk
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       responses:
-        "202": { description: Destroying }
+        "202":
+          description: Being destroyed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, state]
+                properties:
+                  id: { type: string }
+                  state: { type: string, const: destroying }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/sandboxes/{id}/exec:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
     post:
-      summary: Start a process; returns immediately with an exec handle
+      operationId: startExec
+      tags: [execs]
+      summary: Start a process and return at once
+      description: Resumes a paused sandbox first.
       parameters:
-        - $ref: "#/components/parameters/SandboxID"
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
               required: [argv]
               properties:
-                argv: { type: array, items: { type: string }, minItems: 1 }
+                argv: { type: array, items: { type: string }, minItems: 1, examples: [[bash, -lc, make test]] }
                 cwd: { type: string }
                 env: { type: object, additionalProperties: { type: string } }
-                tty: { type: boolean }
+                tty: { type: boolean, default: false }
       responses:
         "201":
           description: Started
@@ -166,80 +236,272 @@ paths:
             application/json:
               schema:
                 type: object
-                properties: { exec_id: { type: string } }
-  /v1/sandboxes/{id}/ports/{port}:
-    delete:
-      summary: Close a previously exposed port
-      parameters:
-        - $ref: "#/components/parameters/SandboxID"
-        - name: port
-          in: path
-          required: true
-          schema: { type: integer }
-      responses:
-        "200": { description: Closed }
+                required: [exec_id, state]
+                properties:
+                  exec_id: { type: string }
+                  state: { $ref: "#/components/schemas/ExecState" }
+                  replayed: { type: boolean, description: "True when this is an exec that an earlier request with the same key started" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/EgressExceeded" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotRunning" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500":
+          description: exec_failed when the process could not be started, exec_log_unavailable when the node cannot record output, or internal.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/execs/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ExecID"
     get:
-      summary: Poll exec status/exit code
-      parameters: [{ $ref: "#/components/parameters/ExecID" }]
+      operationId: getExec
+      tags: [execs]
+      summary: Get the state and exit code of an exec
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Exec" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
     delete:
-      summary: Kill the exec (SIGKILL)
-      parameters: [{ $ref: "#/components/parameters/ExecID" }]
-      responses: { "202": { description: Killing } }
-  /v1/execs/{id}/stream:
-    get:
-      summary: SSE stream of stdout/stderr/exit; resumable via ?offset=N
+      operationId: killExec
+      tags: [execs]
+      summary: Kill an exec (SIGKILL)
       parameters:
-        - $ref: "#/components/parameters/ExecID"
-        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "202":
+          description: Signal sent. The exec ends with state killed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, state]
+                properties:
+                  id: { type: string }
+                  state: { type: string, const: killing }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: exec_finished, kill_failed or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/execs/{id}/stream:
+    parameters:
+      - $ref: "#/components/parameters/ExecID"
+    get:
+      operationId: streamExec
+      tags: [execs]
+      summary: Follow the combined output as server-sent events
+      description: |
+        With `encoding=base64`, which every new client should use:
+
+        ```
+        id: 1532
+        event: output.b64
+        data: aGVsbG8K
+
+        id: 1532
+        event: exit
+        data: {"exit_code":0,"state":"exited"}
+        ```
+
+        `id` is the offset in raw bytes just AFTER the chunk. To resume, pass the
+        last id as `offset` or in the `Last-Event-ID` header. An event counts
+        only once its closing blank line has arrived: a client that stopped in
+        the middle of one resumes from the id before it.
+
+        `exit` is sent once, after all output. A `: ping` comment is sent every
+        15 seconds while nothing happens.
+
+        Without `encoding`, output arrives as `event: output` with newlines
+        written as `\n`. That form cannot represent output that contains a
+        literal backslash-n or bytes that are not UTF-8, and exists only for old
+        clients.
+      parameters:
+        - { name: offset, in: query, description: Raw byte offset to start from, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: encoding, in: query, schema: { type: string, enum: [base64] } }
+        - { name: follow, in: query, description: "false returns what is recorded so far and ends", schema: { type: boolean, default: true } }
+        - { name: Last-Event-ID, in: header, description: Same as offset. Browsers send it when they reconnect, schema: { type: string } }
       responses:
         "200":
-          description: text/event-stream with events output|exit|timeout
+          description: "An event stream with output.b64 (or output) and exit events"
           content:
-            text/event-stream: {}
+            text/event-stream:
+              schema: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429":
+          description: >-
+            rate_limited, or too_many_streams when this credential has as many
+            output streams open as it may. Only rate_limited has Retry-After; for
+            the other, close streams that you no longer read.
+          headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
   /v1/execs/{id}/stdin:
+    parameters:
+      - $ref: "#/components/parameters/ExecID"
     post:
-      summary: Write raw bytes to the exec's stdin
-      parameters: [{ $ref: "#/components/parameters/ExecID" }]
-      requestBody: { content: { application/octet-stream: {} } }
-      responses: { "200": { description: Written } }
+      operationId: writeExecStdin
+      tags: [execs]
+      summary: Write raw bytes to standard input
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: close
+          in: query
+          description: "1 closes standard input after writing the body, which may be empty. The exec can still be signalled."
+          schema: { type: string, enum: ["1"] }
+      requestBody:
+        required: false
+        description: At most 1 MiB
+        content: { application/octet-stream: {} }
+      responses:
+        "200":
+          description: Written
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [written]
+                properties:
+                  written: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: exec_finished, stdin_closed or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429":
+          description: >-
+            Too many requests, or the process is not reading its input and the
+            buffer is full. Nothing was written, so a retry is safe.
+          headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/sandboxes/{id}/fs/{path}:
     parameters:
       - $ref: "#/components/parameters/SandboxID"
       - name: path
         in: path
         required: true
+        description: Path inside the sandbox without the leading slash. It may contain slashes.
         schema: { type: string }
     get:
-      summary: Read file bytes (?offset=&length=) or list dir (?list=true)
-      responses:
-        "200": { description: File bytes or listing JSON }
-        "404": { description: Missing; error names the parent's contents where known }
-    put:
-      summary: Write file (parents auto-created); ?append=true appends
-      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
-      requestBody: { content: { application/octet-stream: {} } }
-      responses: { "201": { description: Written } }
-    delete:
-      summary: Remove file or directory tree
-      responses: { "200": { description: Deleted } }
-  /v1/sandboxes/{id}/ports:
-    post:
-      summary: Expose a port; returns preview URL (+token unless public)
+      operationId: readFile
+      tags: [files]
+      summary: Read a file or list a directory
+      description: Lists when list=true or when the path ends in a slash.
       parameters:
-        - $ref: "#/components/parameters/SandboxID"
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: length, in: query, description: 0 reads to the end, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: list, in: query, schema: { type: boolean, default: false } }
+        - { name: limit, in: query, description: Listing only, schema: { type: integer, minimum: 1, default: 200 } }
+        - { name: after, in: query, description: Listing only. Continue after this entry name, schema: { type: string } }
+      responses:
+        "200":
+          description: The bytes of the file, or a listing sorted by name
+          content:
+            application/octet-stream: {}
+            application/json: { schema: { $ref: "#/components/schemas/DirListing" } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/EgressExceeded" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotRunning" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504": { $ref: "#/components/responses/AgentTimeout" }
+    put:
+      operationId: writeFile
+      tags: [files]
+      summary: Write a file, creating parent directories
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - { name: append, in: query, schema: { type: boolean, default: false } }
+      requestBody:
+        required: true
+        description: At most 64 MiB
+        content: { application/octet-stream: {} }
+      responses:
+        "201":
+          description: Written
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [path, size]
+                properties:
+                  path: { type: string }
+                  size: { type: integer, description: Bytes in this request }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/EgressExceeded" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotRunning" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+        "504": { $ref: "#/components/responses/AgentTimeout" }
+    delete:
+      operationId: removeFile
+      tags: [files]
+      summary: Remove a file or a directory tree
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted]
+                properties:
+                  deleted: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/EgressExceeded" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/NotRunning" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/sandboxes/{id}/ports:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      operationId: exposePort
+      tags: [ports]
+      summary: Expose a port and return its preview URL
+      parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
               required: [port]
               properties:
-                port: { type: integer }
-                public: { type: boolean, default: false }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+                public: { type: boolean, default: false, description: Reachable without a token. Sandbox tokens may not set it }
       responses:
         "201":
           description: Exposed
@@ -247,58 +509,148 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [port, url, public]
                 properties:
                   port: { type: integer }
                   url: { type: string }
                   public: { type: boolean }
-                  token: { type: string }
-  /v1/sandboxes/{id}/pause:
-    post:
-      summary: Snapshot memory+disk to storage; frees all RAM (scale-to-zero)
+                  token: { type: string, description: Needed to open the URL. Absent when public }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/sandboxes/{id}/ports/{port}:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+      - { name: port, in: path, required: true, schema: { type: integer, minimum: 1, maximum: 65535 } }
+    delete:
+      operationId: closePort
+      tags: [ports]
+      summary: Withdraw a port
       parameters:
-        - $ref: "#/components/parameters/SandboxID"
         - $ref: "#/components/parameters/IdempotencyKey"
       responses:
-        "200": { description: Paused }
-        "409": { description: Tier cannot pause }
-  /v1/sandboxes/{id}/resume:
-    post:
-      summary: Resume a paused sandbox (implicit on most other calls)
-      parameters:
-        - $ref: "#/components/parameters/SandboxID"
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses: { "200": { description: Resumed } }
-  /v1/sandboxes/{id}/snapshots:
-    post:
-      summary: Point-in-time snapshot (lineage-tracked; user-touched snapshots stay private to one lineage)
-      parameters:
-        - $ref: "#/components/parameters/SandboxID"
-        - $ref: "#/components/parameters/IdempotencyKey"
-      responses:
-        "201":
-          description: Snapshotted
+        "200":
+          description: Closed
           content:
             application/json:
               schema:
                 type: object
+                required: [closed]
+                properties:
+                  closed: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/sandboxes/{id}/pause:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      operationId: pauseSandbox
+      tags: [sandboxes]
+      summary: Save memory and disk and free the node's RAM
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200": { $ref: "#/components/responses/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: pause_unsupported on the process tier, pause_failed or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/sandboxes/{id}/resume:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      operationId: resumeSandbox
+      tags: [sandboxes]
+      summary: Resume a paused sandbox
+      description: Starting an exec or using a file does this implicitly.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200": { $ref: "#/components/responses/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { $ref: "#/components/responses/EgressExceeded" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: resume_failed or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/sandboxes/{id}/snapshots:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
+    post:
+      operationId: snapshotSandbox
+      tags: [sandboxes]
+      summary: Take a snapshot of a running sandbox
+      description: The sandbox keeps running afterwards. A snapshot stays private to the lineage of its sandbox.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: Taken
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, kind, lineage]
                 properties:
                   id: { type: string }
                   kind: { type: string }
                   lineage: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: not_running, snapshot_failed, an isolation tier without snapshots, or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/sandboxes/{id}/tokens:
+    parameters:
+      - $ref: "#/components/parameters/SandboxID"
     post:
-      summary: Mint a sandbox-scoped JWT (audience = this sandbox; no destroy scope)
+      operationId: mintSandboxToken
+      tags: [sandboxes]
+      summary: Mint a token that can reach only this sandbox
+      description: >-
+        For end users and their agents. A sandbox token can mint only scopes that
+        it holds itself. DELETE on this path revokes tokens before they expire.
       parameters:
-        - $ref: "#/components/parameters/SandboxID"
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
+        required: false
         content:
           application/json:
             schema:
               type: object
               properties:
-                scopes: { type: array, items: { type: string, enum: [exec, fs, ports] } }
-                ttl_secs: { type: integer, default: 86400 }
+                scopes: { type: array, items: { type: string, enum: [exec, fs, ports] }, default: [exec, fs, ports] }
+                ttl_secs: { type: integer, minimum: 0, default: 86400, description: At most 604800 (7 days) }
       responses:
         "201":
           description: Minted
@@ -306,62 +658,1537 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [token, sandbox_id, scopes, expires_at]
                 properties:
                   token: { type: string }
+                  sandbox_id: { type: string }
                   scopes: { type: array, items: { type: string } }
                   expires_at: { type: string, format: date-time }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    delete:
+      operationId: revokeSandboxTokens
+      tags: [sandboxes]
+      summary: Revoke every token of this sandbox
+      description: >-
+        Takes effect at once, also for tokens that were minted by other tokens.
+        Open output streams end within seconds. Tokens minted afterwards work. It
+        needs an API key, and changes neither API keys nor the tokens of exposed
+        ports: withdraw the port for those.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204": { description: Revoked }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/templates:
     get:
-      summary: List templates
-      responses: { "200": { description: OK } }
+      operationId: listTemplates
+      tags: [templates]
+      summary: List the templates of a project
+      parameters:
+        - $ref: "#/components/parameters/ProjectFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates: { type: array, items: { $ref: "#/components/schemas/Template" } }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
     post:
-      summary: Register a template
-      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
-      responses: { "201": { description: Created } }
+      operationId: createTemplate
+      tags: [templates]
+      summary: Create or replace a template
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                id: { type: string, description: Replaces this template of your project. Omit it to have an id generated }
+                name: { type: string }
+                project_id: { type: string }
+                image: { type: string, description: Name of an image that your operator registered }
+                mem_mib: { type: integer, minimum: 0, default: 512 }
+                vcpus: { type: integer, minimum: 0, default: 1 }
+                warm_cmd: { type: string }
+                rootfs_path: { type: string, deprecated: true, description: Refused with 403 host_path_forbidden. Use image }
+                kernel_path: { type: string, deprecated: true, description: Refused with 403 host_path_forbidden. Use image }
+      responses:
+        "201": { description: Stored, content: { application/json: { schema: { $ref: "#/components/schemas/Template" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: host_path_forbidden, or the credential may not create templates.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: template_id_taken or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/templates/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: deleteTemplate
+      tags: [templates]
+      summary: Delete a template that no sandbox uses
+      description: >-
+        Every sandbox that is not destroyed counts as a user, including paused
+        and failed ones, because they start from the template again. The image
+        stays; once no template names it, the operator can delete it.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204": { description: Deleted }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: template_in_use or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/events:
     get:
-      summary: Lifecycle event feed (the metering ledger)
+      operationId: listEvents
+      tags: [account]
+      summary: List lifecycle events
+      description: Events are kept for limits.retention_days (default 30).
       parameters:
         - { name: sandbox_id, in: query, schema: { type: string } }
         - { name: type, in: query, schema: { type: string } }
-        - { name: after, in: query, schema: { type: integer, description: unix millis } }
-      responses: { "200": { description: OK } }
+        - { name: after, in: query, description: Only events later than this. Unix milliseconds, schema: { type: integer } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events: { type: array, items: { $ref: "#/components/schemas/Event" } }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
   /v1/usage:
     get:
-      summary: Usage rollups grouped for customer-side billing
+      operationId: getUsage
+      tags: [account]
+      summary: Usage per end user, project or sandbox
+      description: Covers [from, to), at most 92 days. The default is the last 30 days.
       parameters:
         - { name: group_by, in: query, schema: { type: string, enum: [external_user_id, project_id, sandbox_id] } }
-        - { name: from, in: query, schema: { type: integer } }
-        - { name: to, in: query, schema: { type: integer } }
-      responses: { "200": { description: OK } }
+        - $ref: "#/components/parameters/ProjectFilter"
+        - { name: from, in: query, description: Unix milliseconds, schema: { type: integer } }
+        - { name: to, in: query, description: Unix milliseconds, schema: { type: integer } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 10000, default: 1000 } }
+        - { name: after, in: query, description: next_cursor of the previous page. Rows are ordered by group, schema: { type: string } }
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [group_by, rows, from, to]
+                properties:
+                  group_by: { type: string }
+                  rows: { type: [array, "null"], items: { $ref: "#/components/schemas/UsageRow" } }
+                  from: { type: integer, description: Unix milliseconds }
+                  to: { type: integer, description: Unix milliseconds }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400":
+          description: bad_request, window_too_wide, or period_not_retained when part of the window has been deleted.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/usage/invoice:
+    get:
+      operationId: getInvoice
+      tags: [account]
+      summary: Price your own usage
+      description: >-
+        Covers [from, to), at most 366 days. The default is the last month. A
+        calendar month that has been invoiced returns the final invoice, which
+        never changes. A project key gets its own usage only, without the
+        organisation's credit and minimum.
+      parameters:
+        - $ref: "#/components/parameters/PeriodFrom"
+        - $ref: "#/components/parameters/PeriodTo"
+      responses:
+        "200": { $ref: "#/components/responses/Invoice" }
+        "400": { $ref: "#/components/responses/BadPeriod" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/usage/egress:
+    get:
+      operationId: getEgress
+      tags: [account]
+      summary: Outbound traffic this calendar month and its quota
+      description: A project key gets only period and status.
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Egress" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/plan:
+    get:
+      operationId: getPlan
+      tags: [account]
+      summary: The plan your organisation is on now
+      responses:
+        "200": { $ref: "#/components/responses/CurrentPlan" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/keys:
+    get:
+      operationId: listKeys
+      tags: [account]
+      summary: List the keys of your organisation
+      description: Needs an organisation key. Secrets are never listed.
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200": { $ref: "#/components/responses/Keys" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: createKey
+      tags: [account]
+      summary: Create a project key
+      description: >-
+        Needs an organisation key. The secret is returned once and not stored. If
+        the response is lost, a retry answers 409 key_already_created and names
+        the key, so that you can revoke it.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project_id]
+              additionalProperties: false
+              properties:
+                project_id: { type: string }
+                label: { type: string, maxLength: 128 }
+                expires_at: { type: string, format: date-time }
+      responses:
+        "201": { $ref: "#/components/responses/NewKey" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/KeyExists" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/keys/{id}:
+    parameters:
+      - $ref: "#/components/parameters/KeyID"
+    delete:
+      operationId: revokeKey
+      tags: [account]
+      summary: Revoke a project key
+      description: Needs an organisation key. Takes effect at once.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204": { description: Revoked }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/orgs:
+    get:
+      operationId: adminListOrgs
+      tags: [admin]
+      summary: List organisations
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orgs]
+                properties:
+                  orgs: { type: array, items: { $ref: "#/components/schemas/Org" } }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: adminCreateOrg
+      tags: [admin]
+      summary: Create an organisation
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Org" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/orgs/{id}/suspend:
+    parameters:
+      - $ref: "#/components/parameters/OrgID"
+    post:
+      operationId: adminSuspendOrg
+      tags: [admin]
+      summary: Suspend an organisation or lift its suspension
+      description: >-
+        Suspension refuses new sandboxes, stops the running ones and closes their
+        preview connections. It deletes no records. Disks are kept for a grace
+        period (limits.suspend_grace_hours, default 72) and the sandboxes are
+        destroyed after it. Lifting the suspension within that time brings them
+        back: with isolation hv with their memory, with kernel and process from
+        their disk. Suspending an organisation again does not extend the
+        grace period.
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [suspended]
+              additionalProperties: false
+              properties:
+                suspended: { type: boolean }
+                reason: { type: string, maxLength: 512, description: Shown to the tenant }
+      responses:
+        "200": { description: The organisation, content: { application/json: { schema: { $ref: "#/components/schemas/Org" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/orgs/{id}/quota:
+    parameters:
+      - $ref: "#/components/parameters/OrgID"
+    put:
+      operationId: adminSetQuota
+      tags: [admin]
+      summary: Set an organisation's monthly egress quota
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [egress_quota_bytes]
+              additionalProperties: false
+              properties:
+                egress_quota_bytes: { type: integer, minimum: -1, description: "0 uses the plan's quota, -1 removes the limit" }
+      responses:
+        "200": { description: The state under the new quota, content: { application/json: { schema: { $ref: "#/components/schemas/Egress" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/admin/orgs/{id}/plan:
+    parameters:
+      - $ref: "#/components/parameters/OrgID"
+    get:
+      operationId: adminGetOrgPlan
+      tags: [admin]
+      summary: The plan an organisation is on now
+      responses:
+        "200": { $ref: "#/components/responses/CurrentPlan" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    put:
+      operationId: adminAssignPlan
+      tags: [admin]
+      summary: Put an organisation on a plan from an instant onwards
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan_id]
+              additionalProperties: false
+              properties:
+                plan_id: { type: string }
+                plan_version: { type: integer, minimum: 0, default: 0, description: 0 means the latest }
+                effective_from: { type: string, format: date-time, description: Defaults to now }
+      responses:
+        "200": { description: Assigned, content: { application/json: { schema: { $ref: "#/components/schemas/PlanAssignment" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: >-
+            period_invoiced when effective_from is inside a period that has been
+            invoiced, or currency_change when the currency would change other
+            than at the start of a month (UTC).
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/admin/orgs/{id}/invoice:
+    parameters:
+      - $ref: "#/components/parameters/OrgID"
+    get:
+      operationId: adminGetInvoice
+      tags: [admin]
+      summary: Price an organisation's usage
+      parameters:
+        - $ref: "#/components/parameters/PeriodFrom"
+        - $ref: "#/components/parameters/PeriodTo"
+      responses:
+        "200": { $ref: "#/components/responses/Invoice" }
+        "400": { $ref: "#/components/responses/BadPeriod" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/admin/orgs/{id}/invoices:
+    parameters:
+      - $ref: "#/components/parameters/OrgID"
+    get:
+      operationId: adminListInvoices
+      tags: [admin]
+      summary: List an organisation's final invoices
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invoices]
+                properties:
+                  invoices: { type: array, items: { $ref: "#/components/schemas/FinalInvoice" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/admin/projects:
+    get:
+      operationId: adminListProjects
+      tags: [admin]
+      summary: List the projects of an organisation
+      parameters:
+        - $ref: "#/components/parameters/RequiredOrgFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [projects]
+                properties:
+                  projects: { type: array, items: { $ref: "#/components/schemas/Project" } }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: adminCreateProject
+      tags: [admin]
+      summary: Create a project
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [org_id, name]
+              additionalProperties: false
+              properties:
+                org_id: { type: string }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                max_sandboxes: { type: integer, minimum: 0, description: "0 or omitted uses limits.max_sandboxes_per_project, which is also the maximum" }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Project" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/keys:
+    get:
+      operationId: adminListKeys
+      tags: [admin]
+      summary: List the keys of an organisation
+      parameters:
+        - $ref: "#/components/parameters/RequiredOrgFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200": { $ref: "#/components/responses/Keys" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: adminCreateKey
+      tags: [admin]
+      summary: Create an organisation key or a project key
+      description: >-
+        The secret is returned once and not stored. With an Idempotency-Key, a
+        retry answers 409 key_already_created and names the key.
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [org_id]
+              additionalProperties: false
+              properties:
+                org_id: { type: string }
+                project_id: { type: string, description: Limits the key to this project }
+                label: { type: string, maxLength: 128 }
+                expires_at: { type: string, format: date-time }
+      responses:
+        "201": { $ref: "#/components/responses/NewKey" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/KeyExists" }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/keys/{id}:
+    parameters:
+      - $ref: "#/components/parameters/KeyID"
+    delete:
+      operationId: adminRevokeKey
+      tags: [admin]
+      summary: Revoke any tenant key
+      description: An id that does not exist is a 404, so a mistyped one cannot pass for a revoked key.
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      responses:
+        "204": { description: Revoked }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/InProgress" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/plans:
+    get:
+      operationId: adminListPlans
+      tags: [admin]
+      summary: List every version of every plan
+      responses:
+        "200":
+          description: Ordered by id and version
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [plans]
+                properties:
+                  plans: { type: array, items: { $ref: "#/components/schemas/Plan" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: adminCreatePlanVersion
+      tags: [admin]
+      summary: Create a plan, or the next version of one
+      description: Versions never change. Organisations stay on the version they were assigned.
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, currency]
+              additionalProperties: false
+              properties:
+                id: { type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,63}$" }
+                name: { type: string, maxLength: 128, description: Defaults to the id }
+                currency: { type: string, pattern: "^[A-Za-z]{3}$" }
+                prices: { type: array, items: { $ref: "#/components/schemas/Price" } }
+                included_cents: { type: integer, minimum: 0, default: 0, description: Credit on every invoice }
+                minimum_cents: { type: integer, minimum: 0, default: 0, description: Least amount of an invoice that is not zero }
+                egress_quota_bytes: { type: integer, minimum: -1, default: 0, description: Per month. 0 and -1 set no limit }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: plan_changed when two requests add a version at once, or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/images:
+    get:
+      operationId: adminListImages
+      tags: [admin]
+      summary: List registered images
+      responses:
+        "200":
+          description: Ordered by name
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [images]
+                properties:
+                  images: { type: array, items: { $ref: "#/components/schemas/Image" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    post:
+      operationId: adminCreateImage
+      tags: [admin]
+      summary: Register an image that tenants can build templates on
+      description: >-
+        Both paths must exist on the node and lie inside driver.template_roots
+        once symlinks are resolved; anything else is 400 image_path_refused. The
+        resolved paths are stored. An image cannot be changed afterwards.
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, rootfs_path]
+              additionalProperties: false
+              properties:
+                name: { type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,127}$" }
+                rootfs_path: { type: string }
+                kernel_path: { type: string, description: hv tier only. Defaults to driver.kernel_image }
+      responses:
+        "201": { description: Registered, content: { application/json: { schema: { $ref: "#/components/schemas/Image" } } } }
+        "400":
+          description: bad_request or image_path_refused.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: image_name_taken or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "413": { $ref: "#/components/responses/TooLarge" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/images/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: adminDeleteImage
+      tags: [admin]
+      summary: Remove an image that no template uses
+      description: The files on the node are left alone.
+      parameters:
+        - $ref: "#/components/parameters/OptionalIdempotencyKey"
+      responses:
+        "204": { description: Removed }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: image_in_use or idempotency_in_progress.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/audit:
+    get:
+      operationId: adminListAudit
+      tags: [admin]
+      summary: List administrative actions
+      description: Every change made through /v1/admin and /v1/keys, recorded in the same transaction as the change.
+      parameters:
+        - { name: org_id, in: query, schema: { type: string } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries]
+                properties:
+                  entries: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
   /v1/nodes:
     get:
-      summary: Cell mode — list registered nodes
-      responses: { "200": { description: OK } }
+      operationId: listNodes
+      tags: [cell]
+      summary: List the nodes that belong to your organisation
+      x-substrate-server: cell
+      parameters:
+        - { name: region, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nodes]
+                properties:
+                  nodes: { type: array, items: { $ref: "#/components/schemas/Node" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/admin/nodes:
+    get:
+      operationId: adminListNodes
+      tags: [admin]
+      summary: List every node of the fleet
+      x-substrate-server: cell
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nodes]
+                properties:
+                  nodes: { type: array, items: { $ref: "#/components/schemas/AdminNode" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/nodes/{id}/drain:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: adminDrainNode
+      tags: [admin]
+      summary: Stop placing new sandboxes on a node, or start again
+      x-substrate-server: cell
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                draining: { type: boolean, default: true }
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/nodes/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: adminRemoveNode
+      tags: [admin]
+      summary: Remove a node and end its credentials
+      x-substrate-server: cell
+      parameters:
+        - { name: force, in: query, description: Give up the sandboxes on it as lost, schema: { type: boolean, default: false } }
+      responses:
+        "204": { description: Removed }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: "node_in_use: the node still has sandboxes" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/enroll-tokens:
+    get:
+      operationId: adminListEnrollTokens
+      tags: [admin]
+      summary: List enrolment tokens, without their secrets
+      x-substrate-server: cell
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tokens]
+                properties:
+                  tokens: { type: array, items: { $ref: "#/components/schemas/EnrollToken" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+    post:
+      operationId: adminCreateEnrollToken
+      tags: [admin]
+      summary: Create a token with which one machine can join
+      x-substrate-server: cell
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Either org_id or shared is required
+              properties:
+                org_id: { type: string, description: The machine belongs to this organisation and runs only its sandboxes }
+                shared: { type: boolean, description: The machine joins the shared fleet }
+                node_id: { type: string, description: The only node id the token is good for. Required to replace a machine }
+                ttl_secs: { type: integer, minimum: 1, maximum: 604800, default: 3600 }
+      responses:
+        "201":
+          description: Created. This is the only time the token is shown.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/EnrollToken" }
+                  - { type: object, required: [token], properties: { token: { type: string } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/admin/enroll-tokens/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: adminDeleteEnrollToken
+      tags: [admin]
+      summary: Withdraw an enrolment token
+      x-substrate-server: cell
+      responses:
+        "204": { description: Withdrawn. A node that has already joined with it stays }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/node/enroll:
     post:
-      summary: Node plane — enroll with a one-time token (nodes dial out; §5.3)
+      operationId: enrollNode
+      tags: [cell]
+      summary: Join the fleet with an enrolment token
+      x-substrate-server: cell
       security: []
-      responses: { "201": { description: Enrolled }, "401": { description: Bad enrollment token } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, node_id, csr, region, tier, api_addr]
+              properties:
+                token: { type: string }
+                node_id: { type: string }
+                csr: { type: string, description: PEM certificate request. The private key stays on the node }
+                name: { type: string }
+                region: { type: string }
+                tier: { $ref: "#/components/schemas/Isolation" }
+                api_addr: { type: string, description: "ip:port at which the cell reaches the node" }
+                version: { type: string }
+      responses:
+        "201":
+          description: Joined
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_id, secret, epoch]
+                properties:
+                  node_id: { type: string }
+                  secret: { type: string }
+                  epoch: { type: integer }
+                  certificate: { type: string }
+                  ca: { type: string }
+        "403": { description: "enroll_token_node: the token is for another node id" }
+        "409": { description: "node_id_taken: the id belongs to another machine or owner" }
+        "422": { description: "node_unreachable: the cell cannot connect to api_addr. The token is still good" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/node/renew:
+    post:
+      operationId: renewNode
+      tags: [cell]
+      summary: Renew the certificate of a node
+      x-substrate-server: cell
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csr]
+              properties:
+                csr: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, required: [certificate], properties: { certificate: { type: string } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/node/heartbeat:
     post:
-      summary: Node plane — capacity heartbeat
+      operationId: nodeHeartbeat
+      tags: [cell]
+      summary: Report the state of a node; the messages are defined in internal/cell/link
+      x-substrate-server: cell
       security: []
-      responses: { "204": { description: OK } }
-parameters:
-  SandboxID:
-    name: id
-    in: path
-    required: true
-    schema: { type: string }
-  ExecID:
-    name: id
-    in: path
-    required: true
-    schema: { type: string }
-  IdempotencyKey:
-    name: Idempotency-Key
-    in: header
-    schema: { type: string }
-    required: false
-    description: Required for mutations by API-key principals; 24h dedupe window
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [api_addr, tier, sandboxes]
+              properties:
+                api_addr: { type: string }
+                tier: { $ref: "#/components/schemas/Isolation" }
+                sandboxes: { type: [array, "null"], items: { type: object } }
+      responses:
+        "200":
+          description: What the node has to do
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  destroy: { type: array, items: { type: string } }
+                  suspended: { type: object, additionalProperties: { type: string } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/node/report:
+    post:
+      operationId: nodeReport
+      tags: [cell]
+      summary: Deliver usage and events of the sandboxes on a node
+      x-substrate-server: cell
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                usage: { type: array, items: { type: object } }
+                events: { type: array, items: { type: object } }
+      responses:
+        "200":
+          description: Recorded, except for the sandboxes in unknown
+          content:
+            application/json:
+              schema: { type: object, properties: { unknown: { type: array, items: { type: string } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >-
+        An organisation key (sk_), a project key (pk_), a sandbox token, or for
+        /v1/admin the operator's admin key (ak_).
+  headers:
+    RetryAfter:
+      description: Seconds to wait before retrying
+      schema: { type: integer }
+  parameters:
+    SandboxID: { name: id, in: path, required: true, schema: { type: string, examples: [sb_476f8zandmyta] } }
+    ExecID: { name: id, in: path, required: true, schema: { type: string } }
+    KeyID: { name: id, in: path, required: true, description: The id of the key and not its secret, schema: { type: string } }
+    OrgID: { name: id, in: path, required: true, schema: { type: string } }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: >-
+        Required with an organisation or project key, optional with a sandbox
+        token. One random value per logical operation; see the introduction.
+      schema: { type: string }
+    OptionalIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Recommended. Without it a retry repeats the operation.
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      description: Rows per page
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+    Cursor:
+      name: cursor
+      in: query
+      description: next_cursor of the previous page
+      schema: { type: string }
+    ProjectFilter:
+      name: project_id
+      in: query
+      description: With an organisation key, only this project
+      schema: { type: string }
+    RequiredOrgFilter: { name: org_id, in: query, required: true, schema: { type: string } }
+    PeriodFrom:
+      name: from
+      in: query
+      description: Start of the period, inclusive
+      schema: { type: string, format: date-time }
+    PeriodTo:
+      name: to
+      in: query
+      description: End of the period, exclusive
+      schema: { type: string, format: date-time }
+  responses:
+    Alive:
+      description: Up
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok]
+            properties:
+              ok: { type: boolean }
+              time: { type: string, format: date-time }
+    Sandbox: { description: The sandbox, content: { application/json: { schema: { $ref: "#/components/schemas/Sandbox" } } } }
+    Invoice: { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Invoice" } } } }
+    CurrentPlan: { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/CurrentPlan" } } } }
+    Keys:
+      description: One page
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [keys]
+            properties:
+              keys: { type: array, items: { $ref: "#/components/schemas/APIKey" } }
+              next_cursor: { $ref: "#/components/schemas/NextCursor" }
+    NewKey:
+      description: Created. This is the only time the secret is shown.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, org_id, kind, created_at, key]
+            properties:
+              id: { type: string }
+              org_id: { type: string }
+              project_id: { type: string }
+              kind: { type: string, enum: [org, project] }
+              label: { type: string }
+              created_at: { type: string, format: date-time }
+              expires_at: { type: string, format: date-time }
+              key: { type: string, description: The secret }
+              warning: { type: string }
+    KeyExists:
+      description: >-
+        key_already_created when an earlier request with this Idempotency-Key
+        created the key named in the message, or idempotency_in_progress.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    BadRequest:
+      description: >-
+        The request is invalid. message names the field, and fix says what to do.
+        Also idempotency_key_required.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    BadPeriod:
+      description: >-
+        bad_request; period_not_retained when part of the period's usage has been
+        deleted, so that the total would be too low; or mixed_currencies when the
+        plan changed currency inside the period.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unauthorized:
+      description: The credential is missing, unknown, expired or revoked
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    EgressExceeded:
+      description: >-
+        egress_quota_exceeded: the sandbox is paused, and its organisation has used
+        up its monthly egress, so it is not resumed.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Forbidden:
+      description: The credential is valid but may not do this
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotFound:
+      description: It does not exist, or belongs to someone else
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotRunning:
+      description: not_running, or idempotency_in_progress
+      headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    InProgress:
+      description: idempotency_in_progress. The first request with this Idempotency-Key is still running
+      headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    TooLarge:
+      description: body_too_large
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    KeyReused:
+      description: idempotency_key_reused. This Idempotency-Key belongs to a request with a different body
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    RateLimited:
+      description: rate_limited
+      headers: { Retry-After: { $ref: "#/components/headers/RetryAfter" } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Internal:
+      description: internal. Quote the X-Request-Id response header when you report it
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Unavailable:
+      description: >-
+        node_full when the node has no room to start the sandbox, busy when too
+        much file data or too many request bodies are in flight, draining when the
+        node is shutting down, or unavailable when the platform's storage does not
+        answer. Nothing was done. Retry after Retry-After seconds with the same
+        Idempotency-Key.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    AgentTimeout:
+      description: >-
+        agent_timeout. The sandbox did not answer in time. A write may have been
+        carried out in part. Retry with a smaller range or file.
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, examples: [quota_exceeded] }
+        message: { type: string }
+        fix: { type: string, description: What to do about it }
+    NextCursor:
+      type: string
+      description: Absent on the last page. Opaque
+    Isolation:
+      type: string
+      enum: [hv, kernel, process]
+      description: >-
+        hv is a virtual machine, kernel is gVisor, process isolates nothing. Files
+        last until the sandbox is destroyed on all of them. kernel and hv can
+        pause, which keeps the processes in a sandbox; on process they end when it
+        or its node restarts
+    SandboxState:
+      type: string
+      enum: [creating, running, paused, archived, destroying, destroyed, error]
+      description: >-
+        archived is a sandbox that was stopped with its disk kept, because its
+        organisation was suspended. It starts again when the suspension ends.
+    ExecState:
+      type: string
+      enum: [running, exited, killed, failed, error]
+    Sandbox:
+      type: object
+      required: [id, state, isolation, mem_mib, vcpus, created_at]
+      properties:
+        id: { type: string, examples: [sb_476f8zandmyta] }
+        template_id: { type: string }
+        external_user_id: { type: string }
+        state: { $ref: "#/components/schemas/SandboxState" }
+        isolation: { $ref: "#/components/schemas/Isolation" }
+        mem_mib: { type: integer }
+        vcpus: { type: integer }
+        env: { type: object, additionalProperties: { type: string } }
+        ttl_idle_secs: { type: integer }
+        ttl_absolute_secs: { type: integer, description: "Destroyed this long after creation. Absent when there is no deadline. Time spent suspended is added to it" }
+        created_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time }
+        error: { type: string, description: Why it is in state error }
+    Exec:
+      type: object
+      required: [id, sandbox_id, argv, state, exit_code, created_at]
+      properties:
+        id: { type: string }
+        sandbox_id: { type: string }
+        argv: { type: array, items: { type: string } }
+        state: { $ref: "#/components/schemas/ExecState" }
+        exit_code: { type: integer, description: Meaningful once state is no longer running }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+    DirListing:
+      type: object
+      required: [path, entries, truncated, count]
+      properties:
+        path: { type: string }
+        entries:
+          type: [array, "null"]
+          items:
+            type: object
+            required: [name, size, dir]
+            properties:
+              name: { type: string }
+              size: { type: integer }
+              dir: { type: boolean }
+        truncated: { type: boolean, description: More entries follow. Continue with after set to the last name }
+        count: { type: integer, description: Entries in the whole directory }
+    Template:
+      type: object
+      required: [id, name, mem_mib, vcpus, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        image: { type: string }
+        mem_mib: { type: integer }
+        vcpus: { type: integer }
+        warm_cmd: { type: string }
+        created_at: { type: string, format: date-time }
+    Event:
+      type: object
+      required: [id, ts, type]
+      properties:
+        id: { type: string }
+        ts: { type: string, format: date-time }
+        type: { type: string, examples: [created] }
+        sandbox_id: { type: string }
+        data: { type: [object, "null"] }
+    UsageRow:
+      type: object
+      required: [group, running_seconds, cpu_seconds, mem_peak_kb, mem_kb_seconds, rx_bytes, tx_bytes]
+      properties:
+        group: { type: string }
+        running_seconds: { type: number }
+        cpu_seconds: { type: number }
+        mem_peak_kb: { type: integer, description: Largest single sample. For display; it is not what is billed }
+        mem_kb_seconds: { type: integer, description: Resident memory integrated over running time. GiB-hours are this divided by 3774873600 }
+        rx_bytes: { type: integer }
+        tx_bytes: { type: integer }
+    Egress:
+      type: object
+      required: [period, status]
+      properties:
+        org_id: { type: string }
+        period: { type: string, description: Calendar month in UTC, examples: ["2027-01"] }
+        tx_bytes: { type: integer }
+        quota_bytes: { type: integer, description: "-1 means unlimited" }
+        status:
+          type: string
+          enum: [ok, warning, exceeded]
+          description: warning from 80% of the quota. New sandboxes are refused once it is exceeded
+    Price:
+      type: object
+      required: [unit, nano_cents]
+      additionalProperties: false
+      properties:
+        unit: { type: string, enum: [sandbox_second, cpu_second, gib_hour, egress_gb] }
+        nano_cents: { type: integer, minimum: 0, description: Price of one unit in billionths of a cent }
+    CurrentPlan:
+      type: object
+      required: [id, version, name, currency, prices]
+      properties:
+        id: { type: string }
+        version: { type: integer, description: 0 for the node's built-in price list }
+        name: { type: string }
+        currency: { type: string }
+        prices: { type: array, items: { $ref: "#/components/schemas/Price" } }
+        included_cents: { type: integer, description: Not shown to project keys }
+        minimum_cents: { type: integer, description: Not shown to project keys }
+    Plan:
+      type: object
+      required: [id, version, name, currency, prices, included_cents, minimum_cents, egress_quota_bytes, created_at]
+      properties:
+        id: { type: string }
+        version: { type: integer }
+        name: { type: string }
+        currency: { type: string }
+        prices: { type: array, items: { $ref: "#/components/schemas/Price" } }
+        included_cents: { type: integer }
+        minimum_cents: { type: integer }
+        egress_quota_bytes: { type: integer }
+        created_at: { type: string, format: date-time }
+    PlanAssignment:
+      type: object
+      required: [org_id, plan_id, plan_version, effective_from]
+      properties:
+        org_id: { type: string }
+        plan_id: { type: string }
+        plan_version: { type: integer }
+        effective_from: { type: string, format: date-time }
+        plan: { $ref: "#/components/schemas/Plan" }
+    Invoice:
+      type: object
+      required: [org_id, plan_id, currency, period_start, period_end, lines, subtotal_cents, credit_cents, total_cents]
+      properties:
+        org_id: { type: string }
+        plan_id: { type: string, description: The plan in force at the end of the period }
+        plan_version: { type: integer }
+        currency: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        lines:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/InvoiceLine" }
+        subtotal_cents: { type: integer }
+        credit_cents: { type: integer }
+        included_cents: { type: integer, description: The plan's monthly credit }
+        minimum_cents: { type: integer, description: The plan's smallest charge }
+        adjustments:
+          type: array
+          description: >-
+            Usage of earlier months that arrived after their invoice was final,
+            at the prices of those months. Only on final invoices.
+          items:
+            type: object
+            required: [period_start, period_end, currency, lines, amount_cents]
+            properties:
+              period_start: { type: string, format: date-time }
+              period_end: { type: string, format: date-time }
+              currency: { type: string }
+              lines:
+                type: [array, "null"]
+                items: { $ref: "#/components/schemas/InvoiceLine" }
+              amount_cents: { type: integer, description: After the credit and the minimum of that month }
+              separate: { type: boolean, description: In another currency than the invoice and not part of its total }
+        adjustment_cents: { type: integer, description: The part of total_cents that comes from adjustments }
+        total_cents: { type: integer }
+    InvoiceLine:
+      type: object
+      required: [unit, quantity, unit_nano_cents, amount_nano_cents, amount_cents]
+      properties:
+        unit: { type: string }
+        quantity: { type: number }
+        unit_nano_cents: { type: integer }
+        amount_nano_cents: { type: integer }
+        amount_cents: { type: integer, description: Rounded for display. The subtotal is rounded once from the exact amounts }
+        plan_id: { type: string }
+        plan_version: { type: integer }
+        from: { type: string, format: date-time, description: Start of the time this line covers }
+        to: { type: string, format: date-time }
+    FinalInvoice:
+      type: object
+      required: [id, org_id, period_start, period_end, status, body, created_at]
+      properties:
+        id: { type: string }
+        org_id: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        status: { type: string, enum: [finalized, charged, failed] }
+        body: { $ref: "#/components/schemas/Invoice" }
+        provider_ref: { type: string }
+        created_at: { type: string, format: date-time }
+    APIKey:
+      type: object
+      required: [id, org_id, kind, created_at]
+      properties:
+        id: { type: string }
+        org_id: { type: string }
+        project_id: { type: string }
+        kind: { type: string, enum: [org, project] }
+        label: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time, description: Accurate to a few minutes }
+        revoked_at: { type: string, format: date-time }
+        revoked_by: { type: string }
+    Org:
+      type: object
+      required: [id, name, created_at, egress_quota_bytes]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        suspended_at: { type: string, format: date-time }
+        suspend_reason: { type: string }
+        egress_quota_bytes: { type: integer, description: "0 uses the plan's quota, -1 removes the limit" }
+    Project:
+      type: object
+      required: [id, org_id, name, max_sandboxes, created_at]
+      properties:
+        id: { type: string }
+        org_id: { type: string }
+        name: { type: string }
+        max_sandboxes: { type: integer }
+        created_at: { type: string, format: date-time }
+    Image:
+      type: object
+      required: [id, name, rootfs_path, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        rootfs_path: { type: string }
+        kernel_path: { type: string }
+        created_at: { type: string, format: date-time }
+    AuditEntry:
+      type: object
+      required: [id, ts, actor, action, target_type, target_id]
+      properties:
+        id: { type: string }
+        ts: { type: string, format: date-time }
+        actor: { type: string, description: "admin:<fingerprint of the admin key> or key:<key id>" }
+        action: { type: string, examples: [org.suspend] }
+        target_type: { type: string }
+        target_id: { type: string }
+        org_id: { type: string }
+        request_id: { type: string }
+        remote_ip: { type: string }
+        detail: { type: object }
+    Readiness:
+      type: object
+      required: [ready]
+      properties:
+        ready: { type: boolean }
+        checks:
+          type: object
+          description: Only with the admin key. ok or the reason for each check
+          additionalProperties: { type: string }
+    Node:
+      type: object
+      required: [id, name, region, tier, mem_total_mib, mem_alloc_mib, live_sandboxes, draining]
+      properties:
+        id: { type: string }
+        org_id: { type: string }
+        name: { type: string }
+        region: { type: string }
+        tier: { $ref: "#/components/schemas/Isolation" }
+        byo: { type: boolean }
+        mem_total_mib: { type: integer }
+        mem_alloc_mib: { type: integer }
+        live_sandboxes: { type: integer }
+        snapshot_cache: { type: [array, "null"], items: { type: string } }
+        draining: { type: boolean }
+        status: { type: string, enum: [active, lost] }
+        version: { type: string }
+        images: { type: array, items: { type: string } }
+        mem_available_mib: { type: integer, description: Free memory of the host; -1 if unknown }
+        enrolled_at: { type: string, format: date-time }
+        last_heartbeat: { type: string, format: date-time }
+    AdminNode:
+      allOf:
+        - { $ref: "#/components/schemas/Node" }
+        - type: object
+          required: [api_addr, down]
+          properties:
+            api_addr: { type: string }
+            down: { type: boolean, description: Silent for so long that requests for its sandboxes are refused }
+            unclaimed_sandboxes: { type: array, items: { type: string }, description: Sandboxes from before an upgrade that no project has. Absent when there are none }
+    EnrollToken:
+      type: object
+      required: [id, created_at, expires_at]
+      properties:
+        id: { type: string }
+        org_id: { type: string }
+        node_id: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        used_at: { type: string, format: date-time }
+        used_by: { type: string }

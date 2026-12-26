@@ -25,7 +25,8 @@ func TestExecCtxCancelKillsGuestProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	ctx := context.Background()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
 	now := timeNow()
 	st.CreateOrg(ctx, &store.Org{ID: "org_1", Name: "o", CreatedAt: now})
 	st.CreateProject(ctx, &store.Project{ID: "prj_1", OrgID: "org_1", Name: "p", MaxSandboxes: 5, CreatedAt: now})
@@ -36,6 +37,7 @@ func TestExecCtxCancelKillsGuestProcess(t *testing.T) {
 	drv := procdrv.NewDriver(buildShimForTest(t))
 	sup := reconcile.NewSupervisor(st, drv, log, cfg.Node.DataDir)
 	go sup.Events(ctx)
+	defer sup.Shutdown(context.Background())
 
 	sb := &store.Sandbox{ID: "sb_cancel00000001", OrgID: "org_1", ProjectID: "prj_1",
 		TemplateID: "tpl_c", Desired: "running", State: store.StateCreating,
@@ -74,7 +76,6 @@ func TestExecCtxCancelKillsGuestProcess(t *testing.T) {
 // just return 202.
 func TestExecKillEndpointTerminatesProcess(t *testing.T) {
 	e := newAttackEnv(t)
-	e.cfg.Node.DataDir = t.TempDir()
 	ctx := context.Background()
 	e.st.PutTemplate(ctx, &store.Template{ID: "tpl_kill0000001", ProjectID: "prj_1", Name: "k", MemMiB: 512, VCPUs: 1, CreatedAt: timeNow()})
 	code, body := e.do("POST", "/v1/sandboxes", `{"template_id":"tpl_kill0000001"}`, e.apiKey, true)

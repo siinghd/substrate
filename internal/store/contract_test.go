@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -13,13 +14,8 @@ import (
 // GetSnapshot/ListSnapshots, ListExecs. One statement each — the point is
 // pinning SQL + scan contracts, not celebrating coverage.
 
-func newContractStore(t *testing.T) Store {
+func seedContract(t *testing.T, s Store) {
 	t.Helper()
-	s, err := OpenSQLite(t.TempDir() + "/contract.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
 	ctx := context.Background()
 	now := time.Now()
 	if err := s.CreateOrg(ctx, &Org{ID: "org_c", Name: "o", CreatedAt: now}); err != nil {
@@ -28,19 +24,22 @@ func newContractStore(t *testing.T) Store {
 	if err := s.CreateProject(ctx, &Project{ID: "prj_c", OrgID: "org_c", Name: "p", MaxSandboxes: 5, CreatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	return s
 }
 
-func TestListOrgsReturnsSeededOrg(t *testing.T) {
-	s := newContractStore(t)
+func TestListOrgsReturnsSeededOrg(t *testing.T) { eachDialect(t, testListOrgsReturnsSeededOrg) }
+
+func testListOrgsReturnsSeededOrg(t *testing.T, s Store) {
+	seedContract(t, s)
 	orgs, err := s.ListOrgs(context.Background())
 	if err != nil || len(orgs) != 1 || orgs[0].ID != "org_c" {
 		t.Fatalf("ListOrgs = %+v, %v", orgs, err)
 	}
 }
 
-func TestDeleteProjectRemovesRow(t *testing.T) {
-	s := newContractStore(t)
+func TestDeleteProjectRemovesRow(t *testing.T) { eachDialect(t, testDeleteProjectRemovesRow) }
+
+func testDeleteProjectRemovesRow(t *testing.T, s Store) {
+	seedContract(t, s)
 	ctx := context.Background()
 	if err := s.DeleteProject(ctx, "prj_c"); err != nil {
 		t.Fatal(err)
@@ -50,8 +49,10 @@ func TestDeleteProjectRemovesRow(t *testing.T) {
 	}
 }
 
-func TestAPIKeyLifecycle(t *testing.T) {
-	s := newContractStore(t)
+func TestAPIKeyLifecycle(t *testing.T) { eachDialect(t, testAPIKeyLifecycle) }
+
+func testAPIKeyLifecycle(t *testing.T, s Store) {
+	seedContract(t, s)
 	ctx := context.Background()
 	now := time.Now()
 	if err := s.CreateAPIKey(ctx, &APIKey{ID: "k9", OrgID: "org_c", ProjectID: "prj_c",
@@ -71,8 +72,10 @@ func TestAPIKeyLifecycle(t *testing.T) {
 	}
 }
 
-func TestTemplatePutListGetDelete(t *testing.T) {
-	s := newContractStore(t)
+func TestTemplatePutListGetDelete(t *testing.T) { eachDialect(t, testTemplatePutListGetDelete) }
+
+func testTemplatePutListGetDelete(t *testing.T, s Store) {
+	seedContract(t, s)
 	ctx := context.Background()
 	now := time.Now()
 	tpl := &Template{ID: "tpl_contract001", ProjectID: "prj_c", Name: "c",
@@ -96,8 +99,44 @@ func TestTemplatePutListGetDelete(t *testing.T) {
 	}
 }
 
+func TestDeleteTemplateNeedsItUnused(t *testing.T) { eachDialect(t, testDeleteTemplateNeedsItUnused) }
+
+func testDeleteTemplateNeedsItUnused(t *testing.T, s Store) {
+	seedContract(t, s)
+	ctx := context.Background()
+	for _, id := range []string{"tpl_used", "tpl_other"} {
+		must(t, s.PutTemplate(ctx, &Template{ID: id, ProjectID: "prj_c", Name: id, CreatedAt: jan1}))
+	}
+	sb := &Sandbox{ID: "sb_1", OrgID: "org_c", ProjectID: "prj_c", TemplateID: "tpl_used", State: StateCreating, CreatedAt: jan1, UpdatedAt: jan1}
+	must(t, s.CreateSandbox(ctx, sb))
+	for _, state := range []SandboxState{StateCreating, StateRunning, StatePaused, StateArchived, StateError, StateDestroying} {
+		sb.State = state
+		must(t, s.UpdateSandbox(ctx, sb))
+		if err := s.DeleteTemplate(ctx, "tpl_used"); !errors.Is(err, ErrConflict) {
+			t.Fatalf("with a sandbox in state %s: %v", state, err)
+		}
+		if _, err := s.GetTemplate(ctx, "tpl_used"); err != nil {
+			t.Fatalf("a refused delete removed it: %v", err)
+		}
+		if state == StateError {
+			sb.Desired = DesiredDestroyed
+		}
+	}
+	must(t, s.DeleteTemplate(ctx, "tpl_other"))
+	sb.State = StateDestroyed
+	must(t, s.UpdateSandbox(ctx, sb))
+	must(t, s.DeleteTemplate(ctx, "tpl_used"))
+	if err := s.DeleteTemplate(ctx, "tpl_used"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("an unknown template: %v", err)
+	}
+}
+
 func TestPortDeleteAndSnapshotReadPaths(t *testing.T) {
-	s := newContractStore(t)
+	eachDialect(t, testPortDeleteAndSnapshotReadPaths)
+}
+
+func testPortDeleteAndSnapshotReadPaths(t *testing.T, s Store) {
+	seedContract(t, s)
 	ctx := context.Background()
 	now := time.Now()
 
@@ -135,8 +174,10 @@ func TestPortDeleteAndSnapshotReadPaths(t *testing.T) {
 	}
 }
 
-func TestListExecsOrderedAndScoped(t *testing.T) {
-	s := newContractStore(t)
+func TestListExecsOrderedAndScoped(t *testing.T) { eachDialect(t, testListExecsOrderedAndScoped) }
+
+func testListExecsOrderedAndScoped(t *testing.T, s Store) {
+	seedContract(t, s)
 	ctx := context.Background()
 	base := time.Now().Add(-time.Hour)
 	for i, sbID := range []string{"sb_a", "sb_b"} {

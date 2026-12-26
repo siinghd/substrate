@@ -65,3 +65,47 @@ func TestEmptySecretRefused(t *testing.T) {
 		t.Fatalf("verify under empty secret returned %v, want ErrBadToken", err)
 	}
 }
+
+func TestTokenCarriesItsEpoch(t *testing.T) {
+	tok, err := MintSandboxTokenInEpoch("s", "iss", "sb_1", 3, []string{"exec"}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cl, err := VerifySandboxToken("s", tok, "sb_1"); err != nil || cl.Epoch != 3 {
+		t.Fatalf("%+v, %v", cl, err)
+	}
+	cell, err := MintCellAssertion("s", "nd_1", CellClaims{OrgID: "org_a", SandboxID: "sb_1", Scopes: []string{"exec"}, TokenEpoch: 3}, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := NewCellVerifier("nd_1")
+	v.SetSecret("s")
+	if p, err := v.Verify(cell); err != nil || p.TokenEpoch != 3 {
+		t.Fatalf("%+v, %v", p, err)
+	}
+}
+
+func TestIdempotencyKeySeparatesRights(t *testing.T) {
+	token := func(epoch int64, scopes ...string) *Principal {
+		return &Principal{Kind: KindSandbox, OrgID: "o", ProjectID: "p", SandboxID: "sb", Scopes: scopes, TokenEpoch: epoch}
+	}
+	base := token(1, "exec", "fs")
+	if same := token(1, "fs", "exec", "fs"); same.IdempotencyKey() != base.IdempotencyKey() {
+		t.Error("the order of scopes changes the key, so a retry would run twice")
+	}
+	for name, other := range map[string]*Principal{
+		"fewer scopes": token(1, "fs"), "no scopes": token(1), "other epoch": token(2, "exec", "fs"),
+		"joined scopes": token(1, "exec fs"),
+	} {
+		if other.IdempotencyKey() == base.IdempotencyKey() {
+			t.Errorf("%s: shares stored responses", name)
+		}
+		if other.Key() != base.Key() {
+			t.Errorf("%s: has a rate limit of its own", name)
+		}
+	}
+	org := &Principal{Kind: KindOrg, OrgID: "o"}
+	if org.IdempotencyKey() != org.Key() {
+		t.Error("API keys: records from before an upgrade would no longer be found")
+	}
+}

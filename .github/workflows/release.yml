@@ -1,0 +1,80 @@
+# A tag v* builds archives and opens a DRAFT release for a person to publish.
+# Run by hand it does everything except the release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: ci
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0 }   # the version comes from the tags
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        # No cache: a poisoned one must not reach a release.
+        with: { go-version-file: go.mod, cache: false }
+      - run: rustup target add "$(uname -m)-unknown-linux-musl"
+      - run: make bin guestd-static
+      - run: tools/release/archive.sh "$(git describe --tags --always)" ${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "archive-${{ matrix.arch }}", path: dist/, if-no-files-found: error }
+
+  # On a clean machine, with nothing but the archive.
+  verify:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "archive-${{ matrix.arch }}" }
+      - run: |
+          tar -xzf substrate_*_${{ matrix.arch }}.tar.gz
+          cd substrate_*_${{ matrix.arch }}
+          (cd bin && sha256sum --check --strict SHA256SUMS)
+          for b in noded cell subctl templates-build; do "bin/$b" --version </dev/null; done
+          test -x bin/substrate-shim
+          test -s LICENSE && test -s THIRD_PARTY_LICENSES
+          sudo deploy/install.sh
+          sudo env PATH=/usr/bin:/bin /usr/local/bin/noded --version
+
+  publish:
+    needs: verify
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write       # create the draft release
+      id-token: write       # sign the attestations
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: archive-*, merge-multiple: true, path: dist }
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with: { path: ., format: spdx-json, output-file: dist/substrate.spdx.json, upload-artifact: false, upload-release-assets: false }
+      - run: cd dist && sha256sum -- * > /tmp/SHA256SUMS && mv /tmp/SHA256SUMS .
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with: { subject-path: "dist/*" }
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file CHANGELOG.md dist/*
+        env: { GH_TOKEN: "${{ github.token }}" }

@@ -172,8 +172,14 @@ func TestAttackSandboxTokenRegistersTemplateWithHostPaths(t *testing.T) {
 		}
 	}
 
-	// Control: operator key registers a clean absolute path.
+	// A clean absolute path is refused too. (It used to be accepted, which let
+	// any tenant key read any directory of the host through a sandbox.)
 	code, body = e.do("POST", "/v1/templates", `{"name":"ok","rootfs_path":"/var/lib/substrate/artifacts/rootfs.ext4"}`, e.apiKey, true)
+	if code != 403 || extractJSON(body, "code") != "host_path_forbidden" {
+		t.Fatalf("host path from a tenant key: %d %s", code, body)
+	}
+	// Control: templates without host paths still work.
+	code, body = doFresh(e.attackEnv, "POST", "/v1/templates", `{"name":"ok"}`, e.apiKey)
 	if code != 201 {
 		t.Fatalf("clean template rejected: %d %s", code, body)
 	}

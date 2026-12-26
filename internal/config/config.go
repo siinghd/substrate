@@ -1,13 +1,20 @@
 // Package config loads noded / control-plane configuration from YAML plus
 // environment overrides. Secrets never live in the file; they arrive via env.
+//
+// Loading is strict. A misspelled key or an unreadable value is an error,
+// because the alternative is booting with a default the operator believes they
+// replaced, and some defaults decide whether tenants are isolated at all.
 package config
 
 import (
+	"bytes"
 	cryptorand "crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"strconv"
+	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 )
@@ -15,17 +22,16 @@ import (
 type Config struct {
 	Mode string `yaml:"mode"` // standalone | node | cell
 
-	Node      NodeConfig     `yaml:"node"`
-	API       APIConfig      `yaml:"api"`
-	Gateway   GatewayConfig  `yaml:"gateway"`
-	Driver    DriverConfig   `yaml:"driver"`
-	Network   NetworkConfig  `yaml:"network"`
-	Snapshots SnapshotConfig `yaml:"snapshots"`
-	Cell      CellConfig     `yaml:"cell"`
-	Limits    LimitsConfig   `yaml:"limits"`
-	Log       LogConfig      `yaml:"log"`
-	Backup    BackupConfig   `yaml:"backup"`
-	Billing   BillingConfig  `yaml:"billing"`
+	Node    NodeConfig    `yaml:"node"`
+	API     APIConfig     `yaml:"api"`
+	Gateway GatewayConfig `yaml:"gateway"`
+	Driver  DriverConfig  `yaml:"driver"`
+	Network NetworkConfig `yaml:"network"`
+	Cell    CellConfig    `yaml:"cell"`
+	Limits  LimitsConfig  `yaml:"limits"`
+	Log     LogConfig     `yaml:"log"`
+	Backup  BackupConfig  `yaml:"backup"`
+	Billing BillingConfig `yaml:"billing"`
 }
 
 type NodeConfig struct {
@@ -34,25 +40,40 @@ type NodeConfig struct {
 	Region        string `yaml:"region"`
 	DataDir       string `yaml:"data_dir"`
 	JailDir       string `yaml:"jail_dir"`
-	CacheDir      string `yaml:"cache_dir"`
 	AdvertiseAddr string `yaml:"advertise_addr"`
-	MemTotalMiB   int    `yaml:"mem_total_mib"`
+	// MemTotalMiB is what sandboxes may use together. 0 = the memory of the
+	// host minus a reserve.
+	MemTotalMiB int `yaml:"mem_total_mib"`
 }
 
 type APIConfig struct {
-	Listen        string `yaml:"listen"`
-	PublicBaseURL string `yaml:"public_base_url"`
-	JWTSecret     string `yaml:"-"` // SUBSTRATE_JWT_SECRET
+	Listen string `yaml:"listen"`
+	// TrustedProxies are the CIDRs whose X-Forwarded-For header is believed.
+	// Anyone else could write that header, so it is empty by default.
+	TrustedProxies []string `yaml:"trusted_proxies"`
+	// MetricsListen serves /metrics away from the public listener. Empty turns
+	// it off.
+	MetricsListen string `yaml:"metrics_listen"`
+	// ShutdownGraceSecs is how long in-flight requests may take to finish
+	// after SIGTERM. noded uses at most a minute, to leave time for stopping
+	// the sandboxes.
+	ShutdownGraceSecs int    `yaml:"shutdown_grace_secs"`
+	JWTSecret         string `yaml:"-"` // SUBSTRATE_JWT_SECRET
 	// AdminKey gates tenant provisioning (/v1/admin/*). Environment only,
 	// never YAML and never the database: a database compromise must not yield
 	// the ability to mint tenants. Empty disables the admin API entirely.
 	AdminKey string `yaml:"-"` // SUBSTRATE_ADMIN_KEY
+	// BootstrapKey becomes the first tenant key when the store is empty.
+	BootstrapKey string `yaml:"-"` // SUBSTRATE_API_KEY
 }
 
 type GatewayConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	Listen     string `yaml:"listen"`
-	BaseDomain string `yaml:"base_domain"` // e.g. run.localhost:8080 or {port}-{sb}.run.example.dev
+	BaseDomain string `yaml:"base_domain"` // previews are {port}-{sandbox}.{base_domain}
+	// PublicURL is the scheme and optional port tenants reach the gateway on,
+	// when that differs from what the gateway itself listens on.
+	PublicURL string `yaml:"public_url"`
 	// AllowProcessTierPreviews opts into preview URLs for the process tier.
 	// OFF by default: a process-tier sandbox is a host process, so its ports
 	// live on the node's own loopback with no per-sandbox address. Proxying
@@ -65,11 +86,22 @@ type GatewayConfig struct {
 }
 
 type DriverConfig struct {
-	Name           string `yaml:"name"` // firecracker | process
+	Name           string `yaml:"name"` // firecracker | gvisor | process
 	FirecrackerBin string `yaml:"firecracker_bin"`
 	JailerBin      string `yaml:"jailer_bin"`
 	KernelImage    string `yaml:"kernel_image"`
-	AllowProcess   bool   `yaml:"allow_process"`
+	// AllowProcess permits the `process` tier, which isolates nothing.
+	AllowProcess bool `yaml:"allow_process"`
+	// ExperimentalFirecracker acknowledges that the hv tier is unvalidated
+	// until the KVM live test (make kvm-test) has passed on this host.
+	ExperimentalFirecracker bool `yaml:"experimental_firecracker"`
+	// TemplateRoots are the only directories template images may come from.
+	// Unset means {node.data_dir}/artifacts/templates; an explicit empty list
+	// refuses every image.
+	TemplateRoots []string `yaml:"template_roots"`
+	// AgentBin is the prebuilt static substrate-shim for the gvisor and
+	// process tiers.
+	AgentBin string `yaml:"agent_bin"`
 	// RunscBin is the gVisor runtime for the tier-`kernel` driver. gVisor's
 	// systrap platform needs no /dev/kvm, which is the whole point of the
 	// tier: it is the only real isolation boundary available on the large
@@ -81,39 +113,80 @@ type DriverConfig struct {
 	// GvisorSockDir holds per-sandbox agent sockets. Kept short and separate
 	// from the data dir because a unix socket path is capped near 108 bytes.
 	GvisorSockDir string `yaml:"gvisor_sock_dir"`
-	// GvisorOverlaySizeMiB caps how much one sandbox may write. Guest writes
-	// go to a private overlay, never to the shared template; without a cap one
-	// guest filled the node's data volume for every other tenant on it.
+	// GvisorOverlaySizeMiB is the size of a new sandbox's disk, which caps how
+	// much it may write; without a cap one guest filled the node's data volume
+	// for every other tenant on it.
 	GvisorOverlaySizeMiB int `yaml:"gvisor_overlay_size_mib"`
+	// GvisorDiskOvercommitRatio is how many times over the data volume may be
+	// promised to sandbox disks, which take up only what is written to them.
+	GvisorDiskOvercommitRatio float64 `yaml:"gvisor_disk_overcommit_ratio"`
+	// GvisorKeepOldRunsc lets sandboxes stay on the runsc they were started with
+	// after an upgrade of it. Only that version can load their memory.
+	GvisorKeepOldRunsc bool `yaml:"gvisor_keep_old_runsc"`
 }
 
 type NetworkConfig struct {
-	NodeBlockCIDR string `yaml:"node_block_cidr"` // RFC6598 /22 for this node, e.g. 100.64.0.0/22
-	MTU           int    `yaml:"mtu"`
-	EgressPolicy  string `yaml:"egress_policy"` // open (default) | allowlist
+	NodeBlockCIDR string `yaml:"node_block_cidr"` // RFC6598 block for this node
+	MTU           int    `yaml:"mtu"`             // 0 = the built-in default
+	EgressPolicy  string `yaml:"egress_policy"`   // open (default) | allowlist
+	// EgressAllow lists what egress_policy: allowlist opens.
+	EgressAllow []EgressRule `yaml:"egress_allow"`
+	// DNSServers are the external resolvers sandboxes use.
+	DNSServers []string `yaml:"dns_servers"`
+	// AbusePPS is the packets-per-second rate of one sandbox that raises an
+	// alarm when it lasts for 5 minutes. Nothing is blocked. 0 = off.
+	AbusePPS int `yaml:"abuse_pps"`
 	// UplinkInterface is the host NIC sandbox egress is masqueraded out of.
 	// Empty means "the interface the default route uses".
 	UplinkInterface string `yaml:"uplink_interface"`
 	// Enabled turns per-sandbox networking on. Off means sandboxes get no
-	// network at all -- which is what every deployment silently had before the
-	// netns layer was wired into noded.
-	Enabled       bool `yaml:"enabled"`
-	BandwidthMbit int  `yaml:"bandwidth_mbit"`
+	// network at all.
+	Enabled bool `yaml:"enabled"`
+	// BandwidthMbit limits each sandbox in each direction. 0 = unlimited.
+	BandwidthMbit int `yaml:"bandwidth_mbit"`
 }
 
-type SnapshotConfig struct {
-	ChunkSizeKB    int    `yaml:"chunk_size_kb"`
-	CacheSizeGB    int    `yaml:"cache_size_gb"`
-	ObjectStoreURL string `yaml:"object_store_url"`
+// EgressRule opens one destination.
+type EgressRule struct {
+	CIDR  string `yaml:"cidr"`
+	Proto string `yaml:"proto"` // tcp | udp | icmp; empty = any
+	Port  int    `yaml:"port"`  // 0 = any
 }
 
 type CellConfig struct {
 	DatabaseURL string `yaml:"database_url"` // postgres://...
 	ListenHTTP  string `yaml:"listen_http"`
-	ListenNodes string `yaml:"listen_nodes"` // mTLS tunnel listener for nodes
+	// ListenNodes was meant for a node tunnel that does not exist. Setting it
+	// is refused.
+	ListenNodes string `yaml:"listen_nodes"`
 	TLSCert     string `yaml:"tls_cert"`
 	TLSKey      string `yaml:"tls_key"`
-	EnrollToken string `yaml:"-"`
+	// NodeCACert and NodeCAKey are the private CA between the cell and its
+	// nodes. Only the cell holds the key.
+	NodeCACert string `yaml:"node_ca_cert"`
+	NodeCAKey  string `yaml:"node_ca_key"`
+	// AllowPlaintextDev permits cell-to-node traffic without TLS. It carries
+	// credentials, so this is for one-machine development only.
+	AllowPlaintextDev bool `yaml:"allow_plaintext_dev"`
+
+	// The cell's own copies of the backup settings; see BackupConfig.
+	BackupEnabled      bool   `yaml:"backup_enabled"`
+	BackupDir          string `yaml:"backup_dir"`
+	BackupIntervalMins int    `yaml:"backup_interval_mins"`
+	BackupKeep         int    `yaml:"backup_keep"`
+
+	// DefaultIsolation is the tier of a create request that names none.
+	DefaultIsolation string `yaml:"default_isolation"`
+	// NodeLostAfterMins is how long a node may be silent before its sandboxes
+	// are declared lost. If the node returns later, it destroys them.
+	NodeLostAfterMins int `yaml:"node_lost_after_mins"`
+	// DBMaxConns bounds the Postgres connections of one cell process.
+	DBMaxConns int `yaml:"db_max_conns"`
+
+	URL         string `yaml:"-"` // SUBSTRATE_CELL_URL, the cell a node joins
+	EnrollToken string `yaml:"-"` // SUBSTRATE_ENROLL_TOKEN, used once
+	// NodeSecret is what the cell derives every node's credentials from.
+	NodeSecret string `yaml:"-"` // SUBSTRATE_NODE_SECRET
 }
 
 type LimitsConfig struct {
@@ -128,9 +201,20 @@ type LimitsConfig struct {
 	// MaxTTLAbsoluteSecs bounds how long a sandbox may pin resources.
 	MaxTTLAbsoluteSecs int `yaml:"max_ttl_absolute_secs"`
 
-	DefaultIdlePauseSecs  int `yaml:"default_idle_pause_secs"`
-	RetentionDays         int `yaml:"retention_days"`
-	MemoryOvercommitRatio int `yaml:"memory_overcommit_ratio"`
+	DefaultIdlePauseSecs int `yaml:"default_idle_pause_secs"`
+	// Retention periods in days; 0 keeps the rows forever. Hourly usage is
+	// what invoices are computed from, so it outlives the raw samples.
+	RetentionDays         int `yaml:"retention_days"` // lifecycle events
+	UsageRetentionDays    int `yaml:"usage_retention_days"`
+	RawUsageRetentionDays int `yaml:"raw_usage_retention_days"`
+	SuspendGraceHours     int `yaml:"suspend_grace_hours"` // how long a suspended org keeps its disks
+	// MemoryOvercommitRatio multiplies node memory for placement. 1 means no
+	// overcommit.
+	MemoryOvercommitRatio float64 `yaml:"memory_overcommit_ratio"`
+	// MaxExecLogMiB caps the recorded output of one exec.
+	MaxExecLogMiB int `yaml:"max_exec_log_mib"`
+	// MaxRateRPS is the sustained API request rate allowed per key.
+	MaxRateRPS int `yaml:"max_rate_rps"`
 }
 
 // BackupConfig controls scheduled store snapshots.
@@ -149,9 +233,8 @@ type BackupConfig struct {
 	Keep int `yaml:"keep"`
 }
 
-// BillingConfig holds the price list. One node-wide plan for now: per-org
-// plans need a schema migration and are the obvious next step. Prices are in
-// NANO-CENTS per unit (1e-9 of a cent) so a per-second price does not round to
+// BillingConfig holds the price list of every organisation that was not given a
+// plan of its own through the admin API. Prices are in NANO-CENTS per unit (1e-9 of a cent) so a per-second price does not round to
 // zero -- see internal/billing.
 type BillingConfig struct {
 	PlanID   string `yaml:"plan_id"`
@@ -168,22 +251,24 @@ type BillingConfig struct {
 
 type LogConfig struct {
 	Level string `yaml:"level"`
-	JSON  bool   `yaml:"json"`
+	// JSON is accepted only as true: logs are always JSON lines.
+	JSON bool `yaml:"json"`
 }
 
 func Defaults() *Config {
 	return &Config{
 		Mode: "standalone",
 		Node: NodeConfig{
-			ID:       "",
-			Name:     hostname(),
-			Region:   "local",
-			DataDir:  "/var/lib/substrate",
-			JailDir:  "/srv/jail",
-			CacheDir: "/var/cache/substrate",
+			ID:      "",
+			Name:    hostname(),
+			Region:  "local",
+			DataDir: "/var/lib/substrate",
+			JailDir: "/srv/jail",
 		},
 		API: APIConfig{
-			Listen: ":8080",
+			Listen:            ":8080",
+			MetricsListen:     "127.0.0.1:9090",
+			ShutdownGraceSecs: 25,
 		},
 		Gateway: GatewayConfig{
 			Enabled:    true,
@@ -193,14 +278,16 @@ func Defaults() *Config {
 			AllowProcessTierPreviews: false,
 		},
 		Driver: DriverConfig{
-			Name:                 "process",
-			FirecrackerBin:       "/usr/local/bin/firecracker",
-			JailerBin:            "/usr/local/bin/jailer",
-			KernelImage:          "/var/lib/substrate/artifacts/vmlinux",
-			AllowProcess:         true,
-			RunscBin:             "runsc",
-			GvisorSockDir:        "/run/substrate-gvisor/sock",
-			GvisorOverlaySizeMiB: 2048,
+			Name:                      "process",
+			FirecrackerBin:            "/usr/local/bin/firecracker",
+			JailerBin:                 "/usr/local/bin/jailer",
+			KernelImage:               "/var/lib/substrate/artifacts/vmlinux",
+			AgentBin:                  "/usr/local/lib/substrate/substrate-shim",
+			RunscBin:                  "runsc",
+			GvisorSockDir:             "/run/substrate-gvisor/sock",
+			GvisorOverlaySizeMiB:      2048,
+			GvisorDiskOvercommitRatio: 1,
+			GvisorKeepOldRunsc:        true,
 		},
 		Network: NetworkConfig{
 			Enabled: true,
@@ -213,9 +300,14 @@ func Defaults() *Config {
 			EgressPolicy:  "open",
 			BandwidthMbit: 100,
 		},
-		Snapshots: SnapshotConfig{
-			ChunkSizeKB: 512,
-			CacheSizeGB: 50,
+		Cell: CellConfig{
+			BackupEnabled:      true,
+			BackupDir:          "/var/backups/substrate",
+			BackupIntervalMins: 60,
+			BackupKeep:         48,
+			DefaultIsolation:   "hv",
+			NodeLostAfterMins:  60,
+			DBMaxConns:         32,
 		},
 		Limits: LimitsConfig{
 			MaxSandboxesPerProject: 1000,
@@ -225,9 +317,14 @@ func Defaults() *Config {
 			MaxVCPUs:               16,
 			MaxTTLAbsoluteSecs:     30 * 24 * 3600,
 			RetentionDays:          30,
-			MemoryOvercommitRatio:  3,
+			UsageRetentionDays:     400, // a year of invoices plus time to dispute one
+			RawUsageRetentionDays:  7,
+			SuspendGraceHours:      72,
+			MemoryOvercommitRatio:  1,
+			MaxExecLogMiB:          64,
+			MaxRateRPS:             50,
 		},
-		Log:     LogConfig{Level: "info"},
+		Log:     LogConfig{Level: "info", JSON: true},
 		Billing: BillingConfig{PlanID: "default", Currency: "usd"},
 		Backup: BackupConfig{
 			Enabled:      true,
@@ -238,103 +335,102 @@ func Defaults() *Config {
 	}
 }
 
-func Load(path string) (*Config, error) {
+// Load reads the file at path, applies the environment and validates the
+// result. An empty path means defaults; "-" reads standard input.
+//
+// Binaries should use LoadNode or LoadCell, which also check the mode.
+func Load(path string) (*Config, error) { return load(path, "standalone") }
+
+// LoadNode is Load for noded. It refuses mode cell, which is a different
+// program.
+func LoadNode(path string) (*Config, error) {
+	return load(path, "standalone")
+}
+
+// LoadCell is Load for the control plane. The mode defaults to cell.
+func LoadCell(path string) (*Config, error) {
+	return load(path, "cell")
+}
+
+func load(path, defaultMode string) (*Config, error) {
 	cfg := Defaults()
-	if path != "" && path != "-" {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read config: %w", err)
-		}
-		if err := yaml.Unmarshal(b, cfg); err != nil {
-			return nil, fmt.Errorf("parse config: %w", err)
-		}
+	cfg.Mode = defaultMode
+	// Outside development the tier without isolation has to be asked for.
+	cfg.Driver.AllowProcess = insecureDev()
+	// A cell serves previews only if asked to; nodes have gateways of their own.
+	cfg.Gateway.Enabled = defaultMode != "cell"
+
+	b, err := readSource(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
 	}
-	applyEnv(cfg)
-	if cfg.Node.ID == "" {
+	if err := decodeStrict(b, cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w (docs/CONFIGURATION.md lists every key)", err)
+	}
+	if err := applyEnv(cfg); err != nil {
+		return nil, err
+	}
+	// Before the other checks, which would only list what the wrong program misses.
+	switch {
+	case defaultMode != "cell" && cfg.Mode == "cell":
+		return nil, errors.New("mode cell is not a node: run the cell binary for the control plane")
+	case defaultMode == "cell" && cfg.Mode != "cell":
+		return nil, fmt.Errorf("mode must be cell for the control plane, got %q", cfg.Mode)
+	}
+	// In a fleet the id is part of the node's identity, so noded generates one
+	// and keeps it: hostnames repeat.
+	if cfg.Node.ID == "" && cfg.Mode != "node" {
 		cfg.Node.ID = "nd_" + hostname()
+	}
+	if cfg.Driver.TemplateRoots == nil {
+		cfg.Driver.TemplateRoots = []string{filepath.Join(cfg.Node.DataDir, "artifacts", "templates")}
 	}
 	// Dev convenience without the old footgun: INSECURE_DEV used to leave the
 	// JWT secret EMPTY (anyone could forge sandbox tokens). Generate an
 	// ephemeral per-boot secret instead — dev flows keep working, tokens are
 	// unforgable, and production still refuses to boot without a real secret.
-	if cfg.API.JWTSecret == "" && os.Getenv("SUBSTRATE_INSECURE_DEV") == "1" {
+	if cfg.API.JWTSecret == "" && insecureDev() {
 		b := make([]byte, 32)
 		if _, err := cryptorand.Read(b); err != nil {
 			return nil, fmt.Errorf("generate dev jwt secret: %w", err)
 		}
 		cfg.API.JWTSecret = "dev_" + hex.EncodeToString(b)
 	}
+	if cfg.Cell.NodeSecret == "" {
+		cfg.Cell.NodeSecret = cfg.API.JWTSecret
+	}
 	if err := validate(cfg); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid config: %w", err)
 	}
 	return cfg, nil
 }
 
-func applyEnv(cfg *Config) {
-	str := func(key string, dst *string) {
-		if v := os.Getenv(key); v != "" {
-			*dst = v
-		}
+func readSource(path string) ([]byte, error) {
+	switch path {
+	case "":
+		return nil, nil
+	case "-":
+		return io.ReadAll(os.Stdin)
+	default:
+		return os.ReadFile(path)
 	}
-	integer := func(key string, dst *int) {
-		if v := os.Getenv(key); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				*dst = n
-			}
-		}
-	}
-	str("SUBSTRATE_MODE", &cfg.Mode)
-	str("SUBSTRATE_NODE_ID", &cfg.Node.ID)
-	str("SUBSTRATE_ADVERTISE_ADDR", &cfg.Node.AdvertiseAddr)
-	str("SUBSTRATE_REGION", &cfg.Node.Region)
-	str("SUBSTRATE_DATA_DIR", &cfg.Node.DataDir)
-	str("SUBSTRATE_LISTEN", &cfg.API.Listen)
-	str("SUBSTRATE_PUBLIC_BASE_URL", &cfg.API.PublicBaseURL)
-	str("SUBSTRATE_JWT_SECRET", &cfg.API.JWTSecret)
-	str("SUBSTRATE_ADMIN_KEY", &cfg.API.AdminKey)
-	str("SUBSTRATE_DRIVER", &cfg.Driver.Name)
-	str("SUBSTRATE_FIRECRACKER_BIN", &cfg.Driver.FirecrackerBin)
-	str("SUBSTRATE_JAILER_BIN", &cfg.Driver.JailerBin)
-	str("SUBSTRATE_KERNEL_IMAGE", &cfg.Driver.KernelImage)
-	str("SUBSTRATE_NODE_BLOCK", &cfg.Network.NodeBlockCIDR)
-	str("SUBSTRATE_GATEWAY_LISTEN", &cfg.Gateway.Listen)
-	str("SUBSTRATE_GATEWAY_DOMAIN", &cfg.Gateway.BaseDomain)
-	str("SUBSTRATE_DB_URL", &cfg.Cell.DatabaseURL)
-	str("SUBSTRATE_CELL_HTTP", &cfg.Cell.ListenHTTP)
-	str("SUBSTRATE_CELL_NODES", &cfg.Cell.ListenNodes)
-	str("SUBSTRATE_ENROLL_TOKEN", &cfg.Cell.EnrollToken)
-	integer("SUBSTRATE_IDLE_PAUSE_SECS", &cfg.Limits.DefaultIdlePauseSecs)
-	integer("SUBSTRATE_MAX_SB_PER_PROJECT", &cfg.Limits.MaxSandboxesPerProject)
-	integer("SUBSTRATE_CACHE_GB", &cfg.Snapshots.CacheSizeGB)
 }
 
-func validate(cfg *Config) error {
-	switch cfg.Mode {
-	case "standalone", "node", "cell":
-	default:
-		return fmt.Errorf("mode must be standalone|node|cell, got %q", cfg.Mode)
+func decodeStrict(b []byte, cfg *Config) error {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil // empty, or only comments
+		}
+		return err
 	}
-	switch cfg.Driver.Name {
-	case "firecracker", "gvisor", "process":
-	default:
-		return fmt.Errorf("driver must be firecracker|gvisor|process, got %q", cfg.Driver.Name)
-	}
-	if cfg.Driver.Name == "process" && !cfg.Driver.AllowProcess {
-		return fmt.Errorf("process driver requires driver.allow_process=true")
-	}
-	if cfg.API.JWTSecret == "" && os.Getenv("SUBSTRATE_INSECURE_DEV") != "1" {
-		return fmt.Errorf("SUBSTRATE_JWT_SECRET must be set (or SUBSTRATE_INSECURE_DEV=1 for dev)")
-	}
-	// Short HMAC secrets make sandbox JWTs offline-forgeable; enforce a floor
-	// outside explicit dev mode.
-	if len(cfg.API.JWTSecret) > 0 && len(cfg.API.JWTSecret) < 32 && os.Getenv("SUBSTRATE_INSECURE_DEV") != "1" {
-		return fmt.Errorf("SUBSTRATE_JWT_SECRET must be at least 32 characters (got %d)", len(cfg.API.JWTSecret))
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("more than one YAML document; only one is read")
 	}
 	return nil
 }
-
-// ValidateForTest exposes validation to test packages.
-func ValidateForTest(cfg *Config) error { return validate(cfg) }
 
 func hostname() string {
 	h, err := os.Hostname()

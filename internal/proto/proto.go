@@ -47,6 +47,7 @@ const (
 	OpReseed
 	OpReseedAck
 	OpExecResize
+	OpTimeSync
 )
 
 type Frame struct {
@@ -58,7 +59,14 @@ type Frame struct {
 
 func (f *Frame) has(flag uint8) bool { return f.Flags&flag != 0 }
 
-var ErrFrameTooLarge = errors.New("proto: frame exceeds MaxFrameSize")
+var (
+	ErrFrameTooLarge = errors.New("proto: frame exceeds MaxFrameSize")
+	ErrMuxClosed     = errors.New("proto: mux closed")
+	// ErrStreamClosed is returned by sends on a stream that has ended in both
+	// directions. Without it a KILL for an exec the peer no longer tracks was
+	// reported as delivered.
+	ErrStreamClosed = errors.New("proto: stream closed")
+)
 
 func WriteFrame(w io.Writer, f Frame) error {
 	if len(f.Payload) > MaxFrameSize {
@@ -126,10 +134,36 @@ func ReadFrame(r io.Reader) (Frame, error) {
 
 // stream is one logical operation channel.
 type stream struct {
-	id      uint32
-	ch      chan Frame
-	closed  chan struct{}
-	closeMu sync.Once
+	id uint32
+	ch chan Frame
+	// remoteFin closes when the peer's FIN arrives: no more data, but the peer
+	// may still send control frames until we FIN too (see RecvControl).
+	remoteFin chan struct{}
+	// closed closes when the stream is over in both directions, was abandoned
+	// locally, or the mux died.
+	closed    chan struct{}
+	finOnce   sync.Once
+	closeOnce sync.Once
+
+	localFin bool // guarded by Mux.mu
+}
+
+func newStream(id uint32) *stream {
+	return &stream{
+		id:        id,
+		ch:        make(chan Frame, 64),
+		remoteFin: make(chan struct{}),
+		closed:    make(chan struct{}),
+	}
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // pushTimeout bounds how long the demux loop waits for ONE slow consumer.
@@ -167,7 +201,8 @@ func (s *stream) push(f Frame) (ok bool, stalled bool) {
 	}
 }
 
-func (s *stream) close() { s.closeMu.Do(func() { close(s.closed) }) }
+func (s *stream) close()         { s.closeOnce.Do(func() { close(s.closed) }) }
+func (s *stream) markRemoteFin() { s.finOnce.Do(func() { close(s.remoteFin) }) }
 
 // Mux multiplexes Frame streams over a single byte stream. Hosts allocate odd
 // stream ids, guests even, so both ends can initiate concurrently.
@@ -261,15 +296,11 @@ func (m *Mux) nextStreamID() uint32 {
 
 // Open creates a new stream whose first frame carries op/payload with SYN set.
 func (m *Mux) Open(op uint8, payload []byte) (*Stream, error) {
-	s := &stream{
-		id:     m.nextStreamID(),
-		ch:     make(chan Frame, 64),
-		closed: make(chan struct{}),
-	}
+	s := newStream(m.nextStreamID())
 	m.mu.Lock()
 	if m.isDead() {
 		m.mu.Unlock()
-		return nil, errors.New("proto: mux closed")
+		return nil, ErrMuxClosed
 	}
 	m.streams[s.id] = s
 	m.mu.Unlock()
@@ -288,22 +319,24 @@ func (m *Mux) Accept() (*Stream, error) {
 	case s := <-m.incoming:
 		return &Stream{s: s, m: m}, nil
 	case <-m.done:
-		return nil, errors.New("proto: mux closed")
+		return nil, ErrMuxClosed
 	}
 }
 
-func (m *Mux) isDead() bool {
-	select {
-	case <-m.done:
-		return true
-	default:
-		return false
-	}
-}
+func (m *Mux) isDead() bool { return isClosed(m.done) }
 
 func (m *Mux) writeFrame(f Frame) error {
 	if DebugOutgoing {
 		fmt.Fprintf(os.Stderr, "WIRE-OUT sid=%d flags=%d op=%d len=%d\n", f.StreamID, f.Flags, f.Op, len(f.Payload))
+	}
+	// Refused before touching the wire: nothing was written, so the connection
+	// is still in step. Letting this reach the error path below killed the
+	// whole session over one oversized request.
+	if len(f.Payload) > MaxFrameSize {
+		return ErrFrameTooLarge
+	}
+	if m.isDead() {
+		return ErrMuxClosed
 	}
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
@@ -339,6 +372,26 @@ func (m *Mux) drop(id uint32) {
 	}
 }
 
+// finish records one direction's FIN and forgets the stream once both are in.
+// Keeping the entry after only one FIN is what lets a signal still reach an exec
+// whose stdin has been closed.
+func (m *Mux) finish(s *stream, local bool) {
+	m.mu.Lock()
+	if local {
+		s.localFin = true
+	} else {
+		s.markRemoteFin()
+	}
+	over := s.localFin && isClosed(s.remoteFin)
+	if over {
+		delete(m.streams, s.id)
+	}
+	m.mu.Unlock()
+	if over {
+		s.close()
+	}
+}
+
 // maxStreams bounds concurrently open streams per mux. Each buffered stream
 // can hold 64 frames × up to 1MiB, so an unbounded hostile peer could pin
 // gigabytes of host RAM by opening streams and never reading.
@@ -364,7 +417,7 @@ func (m *Mux) readLoop() {
 				m.reset(f.StreamID)
 				continue
 			}
-			s = &stream{id: f.StreamID, ch: make(chan Frame, 64), closed: make(chan struct{})}
+			s = newStream(f.StreamID)
 			m.streams[f.StreamID] = s
 			m.mu.Unlock()
 			// Bounded handoff: if nothing is accepting, the demux loop must
@@ -402,13 +455,7 @@ func (m *Mux) readLoop() {
 			continue
 		}
 		if f.has(FlagFin) {
-			s.close()
-			// Reclaim the map entry: FIN'd streams were only removed when
-			// the local side called Close, so a peer that FINs and moves on
-			// grew this map without bound over a long session.
-			m.mu.Lock()
-			delete(m.streams, f.StreamID)
-			m.mu.Unlock()
+			m.finish(s, false)
 		}
 	}
 }
@@ -446,79 +493,92 @@ type Stream struct {
 
 func (st *Stream) ID() uint32 { return st.s.id }
 
-// Recv returns the next frame on the stream. Frames carrying FIN are delivered
-// once; subsequent Recv calls return io.EOF after the buffer drains.
+// Recv returns the next frame. The frame carrying the peer's FIN is delivered;
+// after it, Recv returns io.EOF.
 func (st *Stream) Recv() (Frame, error) {
-	select {
-	case f, ok := <-st.s.ch:
-		if !ok {
-			return Frame{}, io.EOF
-		}
-		return f, nil
-	case <-st.s.closed:
-		// drain remaining buffered frames before EOF
-		select {
-		case f, ok := <-st.s.ch:
-			if !ok {
-				return Frame{}, io.EOF
-			}
-			return f, nil
-		default:
-			return Frame{}, io.EOF
-		}
-	}
+	return st.recv(context.Background(), st.s.remoteFin)
 }
 
 // RecvContext is Recv bounded by ctx. Call sites that must never park
 // forever (every request-scoped guest operation) use this.
 func (st *Stream) RecvContext(ctx context.Context) (Frame, error) {
+	return st.recv(ctx, st.s.remoteFin)
+}
+
+// RecvControl is Recv for a consumer that must keep listening after the peer
+// has closed its data direction: it returns io.EOF only once the stream is over
+// in both directions or the mux is dead. An agent serving an exec uses it, so
+// that signals still arrive after stdin was closed.
+func (st *Stream) RecvControl() (Frame, error) {
+	return st.recv(context.Background(), nil)
+}
+
+// recv waits for a frame until the stream closes or eof (if not nil) does.
+// Frames are queued before either channel closes, so what is buffered is always
+// drained first.
+func (st *Stream) recv(ctx context.Context, eof <-chan struct{}) (Frame, error) {
 	select {
-	case f, ok := <-st.s.ch:
-		if !ok {
-			return Frame{}, io.EOF
-		}
+	case f := <-st.s.ch:
 		return f, nil
+	case <-eof:
 	case <-st.s.closed:
-		select {
-		case f, ok := <-st.s.ch:
-			if !ok {
-				return Frame{}, io.EOF
-			}
-			return f, nil
-		default:
-			return Frame{}, io.EOF
-		}
 	case <-ctx.Done():
 		return Frame{}, ctx.Err()
+	}
+	select {
+	case f := <-st.s.ch:
+		return f, nil
+	default:
+		return Frame{}, io.EOF
 	}
 }
 
 func (st *Stream) Send(op uint8, payload []byte) error {
-	return st.m.writeFrame(Frame{StreamID: st.s.id, Op: op, Payload: payload})
+	return st.send(Frame{StreamID: st.s.id, Op: op, Payload: payload})
 }
 
 func (st *Stream) SendBinary(op uint8, payload []byte) error {
-	return st.m.writeFrame(Frame{StreamID: st.s.id, Flags: FlagBinary, Op: op, Payload: payload})
+	return st.send(Frame{StreamID: st.s.id, Flags: FlagBinary, Op: op, Payload: payload})
+}
+
+func (st *Stream) send(f Frame) error {
+	if isClosed(st.s.closed) {
+		if st.m.isDead() {
+			return ErrMuxClosed
+		}
+		return ErrStreamClosed
+	}
+	return st.m.writeFrame(f)
 }
 
 // sendFin puts exactly one FIN on the wire for this stream.
 //
-// The peer reclaims its stream-table entry ONLY on FIN (see readLoop), so a
+// A stream-table entry is reclaimed only when BOTH sides have sent FIN, so a
 // close that stays local leaks an entry on the far side of every stream. Once
 // maxStreams such ghosts accumulate the peer sheds every new stream, and the
-// mux wedges. Close therefore has to be a wire event, not a map delete.
+// mux wedges. Close therefore has to be a wire event, not a map delete, and
+// every accepted stream must be finished by its handler.
 func (st *Stream) sendFin(op uint8, payload []byte) error {
+	if len(payload) > MaxFrameSize {
+		// Checked before the once: a FIN that cannot be sent must not use up
+		// the stream's only one, or the peer would wait for it forever.
+		return ErrFrameTooLarge
+	}
 	var err error
 	st.finOnce.Do(func() {
 		err = st.m.writeFrame(Frame{StreamID: st.s.id, Flags: FlagFin, Op: op, Payload: payload})
+		st.m.finish(st.s, true)
 	})
 	return err
 }
 
 func (st *Stream) SendFin(op uint8, payload []byte) error { return st.sendFin(op, payload) }
 
+// CloseWrite ends the data direction only. The peer sees end of input; frames it
+// sends keep arriving, and control frames may still be sent to it.
 func (st *Stream) CloseWrite() error { return st.sendFin(OpPing, nil) }
 
+// Close abandons the stream in both directions.
 func (st *Stream) Close() error {
 	_ = st.sendFin(OpPing, nil)
 	st.m.drop(st.s.id)

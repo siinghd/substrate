@@ -12,6 +12,7 @@ package billing
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -28,7 +29,8 @@ const (
 	UnitSandboxSecond Unit = "sandbox_second"
 	// UnitCPUSecond is CPU actually consumed.
 	UnitCPUSecond Unit = "cpu_second"
-	// UnitGiBHour is memory held over time (peak MiB x hours).
+	// UnitGiBHour is resident memory over time: each sample's size multiplied by
+	// the time that sample covers, summed over all sandboxes.
 	UnitGiBHour Unit = "gib_hour"
 	// UnitEgressGB is outbound bytes, the dimension that costs real money to
 	// a host and is the usual vector for abuse.
@@ -48,7 +50,9 @@ type Price struct {
 
 // Plan is what an org is charged on.
 type Plan struct {
-	ID       string  `json:"id"`
+	ID string `json:"id"`
+	// Version is 0 for the plan built from the node's config file.
+	Version  int     `json:"version,omitempty"`
 	Name     string  `json:"name"`
 	Currency string  `json:"currency"`
 	Prices   []Price `json:"prices"`
@@ -69,45 +73,91 @@ type Line struct {
 	// that disagrees with an independently computed one.
 	AmountNanoCents int64 `json:"amount_nano_cents"`
 	AmountCents     int64 `json:"amount_cents"`
+	// The plan that set the price. A plan change inside the period gives one
+	// line per unit and plan.
+	PlanID      string `json:"plan_id,omitempty"`
+	PlanVersion int    `json:"plan_version,omitempty"`
+	// The part of the period this line covers. Usage that arrives after the
+	// invoice is final is priced from it.
+	From time.Time `json:"from,omitzero"`
+	To   time.Time `json:"to,omitzero"`
+}
+
+// Adjustment charges for usage of an earlier month that arrived after that
+// month's invoice was final, at that month's prices. The earlier invoice itself
+// never changes.
+type Adjustment struct {
+	PeriodStart time.Time `json:"period_start"`
+	PeriodEnd   time.Time `json:"period_end"`
+	Currency    string    `json:"currency"`
+	// Lines hold only what was not billed before.
+	Lines []Line `json:"lines"`
+	// AmountCents is the difference the late usage makes to the earlier month's
+	// total, after its credit and minimum.
+	AmountCents int64 `json:"amount_cents"`
+	// Separate marks an amount in another currency than the invoice. It is not
+	// part of the total and has to be collected on its own.
+	Separate bool `json:"separate,omitempty"`
 }
 
 // Invoice is one org's charge for one period.
 type Invoice struct {
 	OrgID         string    `json:"org_id"`
-	PlanID        string    `json:"plan_id"`
+	PlanID        string    `json:"plan_id"` // in force at the end of the period
+	PlanVersion   int       `json:"plan_version,omitempty"`
 	Currency      string    `json:"currency"`
 	PeriodStart   time.Time `json:"period_start"`
 	PeriodEnd     time.Time `json:"period_end"`
 	Lines         []Line    `json:"lines"`
 	SubtotalCents int64     `json:"subtotal_cents"`
 	CreditCents   int64     `json:"credit_cents"`
-	TotalCents    int64     `json:"total_cents"`
+	// The plan's terms, kept so that late usage can be priced the same way.
+	IncludedCents int64 `json:"included_cents,omitempty"`
+	MinimumCents  int64 `json:"minimum_cents,omitempty"`
+	// Adjustments are included in TotalCents, except those marked Separate.
+	Adjustments     []Adjustment `json:"adjustments,omitempty"`
+	AdjustmentCents int64        `json:"adjustment_cents,omitempty"`
+	TotalCents      int64        `json:"total_cents"`
 }
 
 // Usage is the metered input for one period, already aggregated.
 type Usage struct {
 	RunningSeconds float64
 	CPUSeconds     float64
-	MemPeakKB      int64
-	RxBytes        int64
-	TxBytes        int64
+	// MemPeakKB is for display. It must not be used to compute a price.
+	MemPeakKB int64
+	// MemKBSeconds is sampled resident memory integrated over running time.
+	MemKBSeconds int64
+	RxBytes      int64
+	TxBytes      int64
 }
 
 // FromRows folds a rollup into a single period total.
 func FromRows(rows []store.UsageRow) Usage {
 	var u Usage
 	for _, r := range rows {
-		u.RunningSeconds += r.RunningSeconds
-		u.CPUSeconds += r.CPUSeconds
-		u.RxBytes += r.RxBytes
-		u.TxBytes += r.TxBytes
-		// Peak memory is a MAXIMUM, not a sum: adding peaks across sandboxes
-		// would bill a tenant for memory that never existed at the same time.
+		u.RunningSeconds += max(0, r.RunningSeconds)
+		u.CPUSeconds += max(0, r.CPUSeconds)
+		u.RxBytes = addUsage(u.RxBytes, r.RxBytes)
+		u.TxBytes = addUsage(u.TxBytes, r.TxBytes)
+		u.MemKBSeconds = addUsage(u.MemKBSeconds, r.MemKBSeconds)
+		// The peak is a MAXIMUM, not a sum: adding peaks across sandboxes would
+		// report memory that never existed at the same time.
 		if r.MemPeakKB > u.MemPeakKB {
 			u.MemPeakKB = r.MemPeakKB
 		}
 	}
 	return u
+}
+
+// addUsage stops at the largest total instead of wrapping to a negative one,
+// which would be billed as nothing. A negative row counts as zero for the same
+// reason: it must not cancel out another project's usage.
+func addUsage(total, v int64) int64 {
+	if v = max(0, v); total > math.MaxInt64-v {
+		return math.MaxInt64
+	}
+	return total + v
 }
 
 // quantity returns how many of `unit` this usage represents.
@@ -118,8 +168,7 @@ func (u Usage) quantity(unit Unit) float64 {
 	case UnitCPUSecond:
 		return u.CPUSeconds
 	case UnitGiBHour:
-		// Peak GiB held for the running duration.
-		return (float64(u.MemPeakKB) / (1024 * 1024)) * (u.RunningSeconds / 3600)
+		return float64(u.MemKBSeconds) / (1024 * 1024 * 3600)
 	case UnitEgressGB:
 		// EGRESS only. Charging for inbound bytes lets anyone on the internet
 		// run up a tenant's bill by sending them traffic.
@@ -128,62 +177,100 @@ func (u Usage) quantity(unit Unit) float64 {
 	return 0
 }
 
-// Rate prices usage against a plan.
+// Rate prices usage against a single plan.
+func Rate(orgID string, plan Plan, u Usage, from, to time.Time) (Invoice, error) {
+	return RateSegments(orgID, []Segment{{Plan: plan, Usage: u}}, from, to)
+}
+
+// Segment is the part of a period during which one plan was in force.
+type Segment struct {
+	Plan  Plan
+	Usage Usage
+	// Zero bounds mean those of the whole period.
+	From, To time.Time
+}
+
+// RateSegments prices a period in which the plan may have changed. Each segment
+// is priced by its own plan. The credit and the minimum belong to the invoice
+// as a whole, are applied once, and come from the last plan.
 //
 // Negative quantities are clamped to zero: a corrupt or backwards sample must
 // never produce a credit that silently reduces a real bill.
-func Rate(orgID string, plan Plan, u Usage, from, to time.Time) (Invoice, error) {
-	if plan.Currency == "" {
-		return Invoice{}, fmt.Errorf("plan %q has no currency", plan.ID)
+func RateSegments(orgID string, segs []Segment, from, to time.Time) (Invoice, error) {
+	if len(segs) == 0 {
+		return Invoice{}, fmt.Errorf("no plan for org %s", orgID)
 	}
 	if to.Before(from) {
 		return Invoice{}, fmt.Errorf("period ends (%s) before it starts (%s)", to, from)
 	}
+	last := segs[len(segs)-1].Plan
 	inv := Invoice{
-		OrgID: orgID, PlanID: plan.ID, Currency: strings.ToUpper(plan.Currency),
+		OrgID: orgID, PlanID: last.ID, PlanVersion: last.Version, Currency: strings.ToUpper(last.Currency),
 		PeriodStart: from, PeriodEnd: to,
+		IncludedCents: last.IncludedCents, MinimumCents: last.MinimumCents,
 	}
-	// Deterministic line order: an invoice that reorders between renders looks
-	// like it changed.
-	prices := append([]Price(nil), plan.Prices...)
-	sort.Slice(prices, func(i, j int) bool { return prices[i].Unit < prices[j].Unit })
 
 	var subtotalNano int64
-	for _, p := range prices {
-		q := u.quantity(p.Unit)
-		if q < 0 {
-			q = 0
+	for _, seg := range segs {
+		if seg.From.IsZero() && seg.To.IsZero() {
+			seg.From, seg.To = from, to
 		}
-		if q == 0 && p.NanoCents == 0 {
-			continue
+		plan := seg.Plan
+		if plan.Currency == "" {
+			return Invoice{}, fmt.Errorf("plan %q has no currency", plan.ID)
 		}
-		amountNano := int64(q * float64(p.NanoCents))
-		subtotalNano += amountNano
-		inv.Lines = append(inv.Lines, Line{
-			Unit: p.Unit, Quantity: q, NanoCents: p.NanoCents,
-			AmountNanoCents: amountNano,
-			AmountCents:     nanoToCents(amountNano),
-		})
+		if !strings.EqualFold(plan.Currency, last.Currency) {
+			return Invoice{}, fmt.Errorf("%w: %s and %s", ErrMixedCurrencies, plan.Currency, last.Currency)
+		}
+		// Deterministic line order: an invoice that reorders between renders
+		// looks like it changed.
+		prices := append([]Price(nil), plan.Prices...)
+		sort.Slice(prices, func(i, j int) bool { return prices[i].Unit < prices[j].Unit })
+		for _, p := range prices {
+			q := max(0, seg.Usage.quantity(p.Unit))
+			if q == 0 && p.NanoCents == 0 {
+				continue
+			}
+			amountNano := price(q, p.NanoCents)
+			subtotalNano = addNano(subtotalNano, amountNano)
+			inv.Lines = append(inv.Lines, Line{
+				Unit: p.Unit, Quantity: q, NanoCents: p.NanoCents,
+				AmountNanoCents: amountNano,
+				AmountCents:     nanoToCents(amountNano),
+				PlanID:          plan.ID, PlanVersion: plan.Version,
+				From: seg.From, To: seg.To,
+			})
+		}
 	}
 	// ROUND ONCE, at the subtotal. Half-up, and only here.
 	inv.SubtotalCents = nanoToCents(subtotalNano)
-
-	credit := plan.IncludedCents
-	if credit > inv.SubtotalCents {
-		credit = inv.SubtotalCents
-	}
-	if credit < 0 {
-		credit = 0
-	}
-	inv.CreditCents = credit
-	inv.TotalCents = inv.SubtotalCents - credit
-	// A minimum applies only to a bill that exists. Applying it to a zero
-	// invoice charges idle customers.
-	if inv.TotalCents > 0 && inv.TotalCents < plan.MinimumCents {
-		inv.TotalCents = plan.MinimumCents
-	}
+	inv.CreditCents, inv.TotalCents = applyTerms(inv.SubtotalCents, last.IncludedCents, last.MinimumCents)
 	return inv, nil
 }
+
+// applyTerms takes the plan's credit off a subtotal and applies its minimum.
+func applyTerms(subtotal, included, minimum int64) (credit, total int64) {
+	credit = max(0, min(included, subtotal))
+	total = subtotal - credit
+	// A minimum applies only to a bill that exists. Applying it to a zero
+	// invoice charges idle customers.
+	if total > 0 && total < minimum {
+		total = minimum
+	}
+	return credit, total
+}
+
+// maxNano bounds every amount, so that neither a sum of them nor rounding can
+// overflow int64 and turn a large bill into a credit. It is 46 million dollars.
+const maxNano = math.MaxInt64 / 2
+
+// price is what a quantity costs. Converting a float beyond int64 is undefined.
+func price(quantity float64, nanoCents int64) int64 {
+	return int64(min(quantity*float64(nanoCents), maxNano))
+}
+
+// addNano adds two amounts of at most maxNano each.
+func addNano(a, b int64) int64 { return min(a+b, maxNano) }
 
 // nanoToCents converts nano-cents to cents, rounding half away from zero.
 func nanoToCents(nano int64) int64 {

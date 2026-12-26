@@ -7,12 +7,18 @@ package store
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
 var (
 	ErrNotFound = errors.New("not found")
 	ErrConflict = errors.New("conflict")
+	// ErrDestroyed refuses a write that would bring a sandbox back to life.
+	ErrDestroyed = errors.New("sandbox is destroyed")
+	// ErrQuota is what every *QuotaError matches with errors.Is.
+	ErrQuota        = errors.New("quota exceeded")
+	ErrOrgSuspended = errors.New("organisation is suspended")
 )
 
 type SandboxState string
@@ -26,6 +32,22 @@ const (
 	StateDestroyed  SandboxState = "destroyed"
 	StateError      SandboxState = "error"
 )
+
+// DesiredDestroyed is the one desired state the store itself understands: it is
+// permanent.
+const DesiredDestroyed = "destroyed"
+
+// QuotaError says which limit refused a sandbox.
+type QuotaError struct {
+	Scope string // project | user | node
+	Limit int
+}
+
+func (e *QuotaError) Error() string {
+	return fmt.Sprintf("%s limit reached (%d)", e.Scope, e.Limit)
+}
+
+func (e *QuotaError) Is(target error) bool { return target == ErrQuota }
 
 type PortMapping struct {
 	Port   int    `json:"port"`
@@ -57,12 +79,22 @@ type Sandbox struct {
 	UpdatedAt       time.Time         `json:"updated_at"`
 	StartedAt       *time.Time        `json:"started_at,omitempty"`
 	PausedAt        *time.Time        `json:"paused_at,omitempty"`
+	// DiskInitialised is set once a machine has started from this sandbox's own
+	// disk. From then on a start must reuse that disk: staging the template
+	// again would erase the tenant's data.
+	DiskInitialised bool `json:"-"`
+	// TokenEpoch is raised to revoke every sandbox token minted so far. Only
+	// RevokeSandboxTokens changes it: UpdateSandbox does not write it, or a caller
+	// with an old copy of the row could bring revoked tokens back.
+	TokenEpoch int64 `json:"-"`
 }
 
 type Template struct {
-	ID         string    `json:"id"`
-	ProjectID  string    `json:"project_id"`
-	Name       string    `json:"name"`
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	Name      string `json:"name"`
+	// Image is the name of an operator-registered image, or "" for the default.
+	Image      string    `json:"image,omitempty"`
 	RootfsPath string    `json:"-"`
 	RootfsSize int64     `json:"rootfs_size_bytes"`
 	KernelPath string    `json:"-"`
@@ -81,6 +113,17 @@ type APIKey struct {
 	KeyHash   string     `json:"-"`
 	CreatedAt time.Time  `json:"created_at"`
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	RevokedBy string     `json:"revoked_by,omitempty"`
+	Label     string     `json:"label,omitempty"`
+	// ExpiresAt nil means the key does not expire. The store returns expired
+	// keys; rejecting them is the authenticator's job (see Active).
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+}
+
+// Active reports whether the key may be used at t.
+func (k *APIKey) Active(t time.Time) bool {
+	return k.RevokedAt == nil && (k.ExpiresAt == nil || t.Before(*k.ExpiresAt))
 }
 
 type Exec struct {
@@ -127,6 +170,8 @@ type UsageSample struct {
 	Running        bool
 	ExternalUserID string
 	ProjectID      string
+	// OrgID may be left empty: InsertUsageSamples resolves missing attribution.
+	OrgID string
 	// IntervalS is the wall-clock span this sample accounts for. Zero means
 	// "use the schema default"; the sampler always sets it explicitly.
 	IntervalS int64

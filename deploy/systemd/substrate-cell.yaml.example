@@ -1,0 +1,44 @@
+# /etc/substrate/cell.yaml -- see docs/CELL.md and docs/CONFIGURATION.md.
+mode: cell
+
+api:
+  # /metrics has no authentication. Keep it off the public address. Not the usual
+  # 9090, so that a node can run on the same machine.
+  metrics_listen: 127.0.0.1:9091
+  shutdown_grace_secs: 25
+  # The proxy in front, so that rate limits apply to the real client.
+  trusted_proxies: [127.0.0.1/32]
+
+cell:
+  # database_url contains a password: set SUBSTRATE_DB_URL in cell.env instead.
+  listen_http: 127.0.0.1:8090   # put a TLS proxy in front
+
+  # Certificates of the cell and its nodes are signed by a CA of their own. Make
+  # it once with: substrate-cell generate-ca /etc/substrate
+  node_ca_cert: /run/credentials/substrate-cell.service/node-ca.crt
+  node_ca_key: /run/credentials/substrate-cell.service/node-ca.key
+
+  # The tier of sandboxes whose create request names none: hv, kernel or process.
+  # Nodes with driver gvisor offer kernel.
+  default_isolation: kernel
+  # A node that is silent for this long is given up, with its sandboxes.
+  node_lost_after_mins: 60
+
+  backup_enabled: true
+  # Mount a different volume from the database's here.
+  backup_dir: /var/lib/substrate-cell/backups
+  backup_interval_mins: 60
+  backup_keep: 48
+
+# Previews of all nodes under one domain. Nodes need the same base_domain.
+# gateway:
+#   enabled: true
+#   listen: 127.0.0.1:8443
+#   base_domain: run.example.com
+
+limits:
+  retention_days: 30
+  usage_retention_days: 400
+
+log:
+  level: info

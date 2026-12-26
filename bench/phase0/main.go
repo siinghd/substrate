@@ -49,24 +49,26 @@ func main() {
 	concurrency := flag.Int("c", 50, "concurrent restores")
 	iterations := flag.Int("n", 100, "total restores")
 	template := flag.String("template", "demo", "template name")
+	cfgPath := flag.String("config", "", "noded config of a node set up for the hv tier (required)")
 	flag.Parse()
+	if flag.NArg() > 0 || *cfgPath == "" {
+		fmt.Fprintln(os.Stderr, "phase0: --config is required and there are no positional arguments")
+		flag.Usage()
+		os.Exit(2)
+	}
 
 	if _, err := os.Stat("/dev/kvm"); err != nil {
 		fmt.Fprintln(os.Stderr, "phase0: /dev/kvm unavailable — this harness only produces valid numbers on KVM hardware (plan §10).")
 		os.Exit(3)
 	}
 
-	cfgPath := "-"
-	for i, a := range os.Args {
-		if a == "--config" && i+1 < len(os.Args) {
-			cfgPath = os.Args[i+1]
-		}
-	}
-	cfg, err := config.Load(cfgPath)
+	cfg, err := config.LoadNode(*cfgPath)
 	if err != nil {
 		fatal(err)
 	}
-	cfg.Driver.Name = "firecracker"
+	if cfg.Driver.Name != "firecracker" {
+		fatal(fmt.Errorf("driver.name is %q; these numbers are only meaningful for firecracker", cfg.Driver.Name))
+	}
 
 	log := logging.New("info")
 	st, err := store.OpenSQLite(cfg.Node.DataDir + "/phase0.db")
@@ -79,8 +81,13 @@ func main() {
 		FirecrackerBin: cfg.Driver.FirecrackerBin,
 		JailerBin:      cfg.Driver.JailerBin,
 		JailBaseDir:    cfg.Node.JailDir,
+		TemplateRoots:  cfg.Driver.TemplateRoots,
+		KernelImage:    cfg.Driver.KernelImage,
 		Log:            log,
 	})
+	if err := drv.Ready(context.Background()); err != nil {
+		fatal(err)
+	}
 	sup := reconcile.NewSupervisor(st, drv, log, cfg.Node.DataDir)
 	go sup.Events(context.Background())
 

@@ -14,8 +14,10 @@ func TestRateLimiterRefillsPerPrincipal(t *testing.T) {
 	now := time.Now()
 	rl.now = func() time.Time { return now }
 
-	if !rl.Allow("victim") || !rl.Allow("victim") {
-		t.Fatal("burst of 2 was not honoured")
+	for range 2 {
+		if !rl.Allow("victim") {
+			t.Fatal("burst of 2 was not honoured")
+		}
 	}
 	if rl.Allow("victim") {
 		t.Fatal("third request inside the same instant was allowed")
@@ -38,8 +40,10 @@ func TestRateLimiterEvictionDoesNotWipeOtherPrincipals(t *testing.T) {
 
 	// An honest tenant spends its whole burst.
 	const honest = "ip_10.0.0.1"
-	if !rl.Allow(honest) || !rl.Allow(honest) {
-		t.Fatal("honest tenant could not spend its burst")
+	for range 2 {
+		if !rl.Allow(honest) {
+			t.Fatal("honest tenant could not spend its burst")
+		}
 	}
 	if rl.Allow(honest) {
 		t.Fatal("honest tenant was not limited after its burst")

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -29,18 +30,22 @@ func TestE2EGracefulShutdown(t *testing.T) {
 	}
 
 	dataDir := t.TempDir()
+	port := freePort(t)
 	cfgPath := filepath.Join(dataDir, "config.yaml")
 	os.WriteFile(cfgPath, []byte(`
 mode: standalone
 node:
   data_dir: `+dataDir+`
 api:
-  listen: 127.0.0.1:0
+  listen: 127.0.0.1:`+strconv.Itoa(port)+`
+  metrics_listen: ""
 gateway:
   enabled: false
 driver:
   name: process
   allow_process: true
+backup:
+  enabled: false
 `), 0o644)
 
 	cmd := exec.Command(bin, "--config", cfgPath)
@@ -49,7 +54,8 @@ driver:
 		t.Fatal(err)
 	}
 
-	time.Sleep(1500 * time.Millisecond) // let it boot
+	t.Cleanup(func() { cmd.Process.Kill() }) // no effect once it has exited
+	waitReady(t, "http://127.0.0.1:"+strconv.Itoa(port))
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("sigterm: %v", err)
 	}

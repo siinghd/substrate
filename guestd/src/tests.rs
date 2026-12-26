@@ -206,6 +206,196 @@ fn mux_reclaims_stream_table_on_fin() {
     }
 }
 
+/// Shared with internal/proto/vectors_test.go, so neither side can change the
+/// layout alone.
+#[test]
+fn exec_frame_vectors() {
+    let vectors: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../internal/proto/testdata/exec_frames.json")).unwrap();
+    assert!(!vectors.is_empty());
+    for v in vectors {
+        let wire = hex_decode(v["wire"].as_str().unwrap());
+        let f = read_frame(&mut Cursor::new(&wire)).unwrap();
+        assert_eq!(f.stream_id as u64, v["stream"], "{v}");
+        assert_eq!(f.flags, v["flags"], "{v}");
+        assert_eq!(f.op, v["op"], "{v}");
+        assert_eq!(hex_encode(&f.payload), v["payload"], "{v}");
+        let mut out = Vec::new();
+        write_frame(&mut out, &f).unwrap();
+        assert_eq!(out, wire, "{v}");
+    }
+}
+
+#[test]
+fn signal_vectors() {
+    let vectors: std::collections::HashMap<String, i32> =
+        serde_json::from_str(include_str!("../../internal/proto/testdata/signals.json")).unwrap();
+    for (name, want) in vectors {
+        assert_eq!(crate::exec::sig_num(&name), want, "{name:?}");
+    }
+}
+
+#[test]
+fn listener_vectors() {
+    let vectors: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../../internal/proto/testdata/listeners.json")).unwrap();
+    for v in vectors {
+        let got = crate::sysinfo::parse_listening(v["table"].as_str().unwrap());
+        assert_eq!(serde_json::json!(got), v["ports"], "{}", v["name"]);
+    }
+}
+
+fn mux_pair() -> (std::sync::Arc<Mux>, std::sync::Arc<Mux>) {
+    let (a, b) = socket_pair();
+    let (a2, b2) = (a.try_clone().unwrap(), b.try_clone().unwrap());
+    (Mux::new(Box::new(a), Box::new(a2), true), Mux::new(Box::new(b), Box::new(b2), false))
+}
+
+/// After the peer's FIN, `recv` ends but `recv_control` still delivers, and the
+/// entry goes away once both sides have finished.
+#[test]
+fn half_close_keeps_control_frames_flowing() {
+    let (host, guest) = mux_pair();
+    let st = host.open(OP_EXEC_REQ, vec![]).unwrap();
+    let got = guest.accept().unwrap();
+    assert_eq!(got.recv().unwrap().op, OP_EXEC_REQ);
+
+    st.send_fin(OP_PING, vec![]).unwrap();
+    assert!(got.recv().unwrap().has(FLAG_FIN));
+    assert!(got.recv().is_none(), "recv must end at the peer's FIN");
+
+    st.send(OP_EXEC_SIGNAL, vec![1]).unwrap();
+    assert_eq!(got.recv_control().unwrap().op, OP_EXEC_SIGNAL);
+
+    got.send_fin(OP_EXEC_EXIT, vec![]).unwrap();
+    assert!(got.recv_control().is_none(), "both sides have sent FIN");
+    assert_eq!(guest.live_stream_count(), 0);
+    assert_eq!(st.recv().unwrap().op, OP_EXEC_EXIT);
+    assert!(st.recv().is_none());
+    assert!(st.send(OP_EXEC_SIGNAL, vec![]).is_err(), "a send on a finished stream must fail");
+}
+
+#[test]
+fn oversized_frame_does_not_kill_the_mux() {
+    let (host, guest) = mux_pair();
+    let st = host.open(OP_PING, vec![]).unwrap();
+    let too_big = vec![0; MAX_FRAME_SIZE as usize + 1];
+    assert!(st.send(OP_PING, too_big.clone()).is_err());
+    assert!(st.send_fin(OP_PING, too_big).is_err());
+    let got = guest.accept().unwrap();
+    got.recv().unwrap();
+    got.send_fin(OP_PONG, vec![]).unwrap();
+    assert_eq!(st.recv().unwrap().op, OP_PONG);
+}
+
+mod reseed_tests {
+    use crate::messages::Reseed;
+    use crate::reseed::{Kernel, Reseeder};
+    use std::io::{Error, Result};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Default, Clone)]
+    struct FakeKernel {
+        calls: Arc<Mutex<Vec<String>>>,
+        root: PathBuf,
+        fail: &'static str,
+    }
+
+    impl FakeKernel {
+        fn call(&self, name: &str, detail: String) -> Result<()> {
+            // The identity must not exist yet: it has to be derived afterwards.
+            let early = self.root.join("etc/machine-id").exists();
+            self.calls.lock().unwrap().push(format!("{name} {detail} early_id={early}"));
+            if self.fail == name {
+                return Err(Error::from_raw_os_error(libc::EPERM));
+            }
+            Ok(())
+        }
+    }
+
+    impl Kernel for FakeKernel {
+        fn set_clock(&self, unix_nanos: i64) -> Result<()> {
+            self.call("clock", unix_nanos.to_string())
+        }
+        fn reseed_rng(&self, entropy: &[u8]) -> Result<()> {
+            self.call("rng", entropy.len().to_string())
+        }
+    }
+
+    fn setup(name: &str, fail: &'static str) -> (PathBuf, FakeKernel, Reseeder) {
+        let root = std::env::temp_dir().join(format!("guestd-reseed-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let k = FakeKernel { root: root.clone(), fail, ..Default::default() };
+        let r = Reseeder::new(root.clone(), Some(Box::new(k.clone())));
+        (root, k, r)
+    }
+
+    fn request() -> Reseed {
+        Reseed { vmgenid: "g1".into(), entropy: "ab".repeat(64), host_unix_nanos: 1_700_000_000_000_000_001 }
+    }
+
+    #[test]
+    fn clock_then_rng_then_identity() {
+        let (root, k, r) = setup("order", "");
+        let ack = r.reseed(&request());
+        assert_eq!(ack.error, "");
+        assert_eq!(ack.machine_id.len(), 32);
+        assert_eq!(
+            *k.calls.lock().unwrap(),
+            ["clock 1700000000000000001 early_id=false", "rng 64 early_id=false"]
+        );
+        assert_eq!(std::fs::read_to_string(root.join("run/substrate/vmgenid")).unwrap(), "g1\n");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn kernel_failures_fail_the_reseed() {
+        for (fail, want) in [("clock", "set clock: "), ("rng", "reseed rng: ")] {
+            let (root, _, r) = setup(fail, fail);
+            let ack = r.reseed(&request());
+            assert!(ack.error.starts_with(want), "{:?}", ack.error);
+            assert_eq!(ack.machine_id, "");
+            assert!(!root.join("etc/machine-id").exists(), "an identity was derived from the frozen RNG");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// The ioctl numbers are ours, not libc's. Unprivileged, the kernel answers a
+    /// known request with EPERM and an unknown one with EINVAL; as root this adds
+    /// (real) randomness, which is harmless.
+    #[test]
+    fn rng_ioctls_are_known_to_the_kernel() {
+        use std::io::Read;
+        let mut entropy = [0u8; 64];
+        std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut entropy).unwrap();
+        match crate::reseed::GuestKernel.reseed_rng(&entropy) {
+            Ok(()) => {}
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}"),
+        }
+    }
+
+    #[test]
+    fn missing_entropy_fails_the_reseed() {
+        let (root, _, r) = setup("noentropy", "");
+        let ack = r.reseed(&Reseed { entropy: String::new(), ..request() });
+        assert!(!ack.error.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconnect_steps_the_clock_only_on_real_drift() {
+        let (root, k, r) = setup("drift", "");
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
+        r.sync_clock(now).unwrap();
+        assert!(k.calls.lock().unwrap().is_empty(), "stepped a correct clock");
+        r.sync_clock(now + 3_600_000_000_000).unwrap();
+        assert_eq!(k.calls.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 mod agent_tests {
     use super::*;
 
@@ -265,7 +455,7 @@ mod agent_tests {
         let m = crate::sysinfo::collect();
         assert!(m.mem_total_kb > 0);
         assert!(m.uptime_s > 0);
-        let ports = crate::sysinfo::listening_ports();
+        let ports = crate::sysinfo::current_ports(std::path::Path::new("/"));
         let _ = ports;
     }
 }

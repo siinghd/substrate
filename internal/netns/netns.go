@@ -1,13 +1,17 @@
 // Package netns implements per-sandbox networking (plan §4): one network
-// namespace per sandbox holding exactly one tap; point-to-point routed /32s
-// allocated from the node's RFC6598 block; no shared L2 bridge. The metadata
-// endpoint drop is the first rule programmed, always (§4.2).
+// namespace per sandbox on a point-to-point /30 allocated from the node's
+// RFC6598 block; no shared L2 bridge. The metadata endpoint drop is the first
+// rule programmed, always (§4.2).
 package netns
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +31,7 @@ import (
 // so a block must be sized N*4. See BlockCapacity.
 type Allocator struct {
 	mu    sync.Mutex
+	cidr  string // canonical form of the block
 	base  net.IP
 	slots int // number of /30s in the block
 	used  []bool
@@ -59,7 +64,7 @@ func NewAllocator(cidr string) (*Allocator, error) {
 	// One /30 per sandbox. The first is skipped so the block's own network
 	// address is never handed to a tenant.
 	slots := size / 4
-	return &Allocator{base: ipnet.IP, slots: slots, used: make([]bool, slots)}, nil
+	return &Allocator{cidr: ipnet.String(), base: ipnet.IP, slots: slots, used: make([]bool, slots)}, nil
 }
 
 // BlockCapacity reports how many sandboxes a block can address, which is a
@@ -86,15 +91,7 @@ func (a *Allocator) Allocate() (Subnet, error) {
 		}
 		a.used[idx] = true
 		a.next = (idx + 1) % a.slots
-		// Full 32-bit add: a per-octet carry truncates for blocks wider than
-		// /16 -- and the plan's block is 100.64/10 -- so allocation #65536
-		// silently collided with #1.
-		net0 := ipToU32(a.base) + uint32(idx)*4
-		return Subnet{
-			Network: u32ToIP(net0),
-			HostIP:  u32ToIP(net0 + 1),
-			GuestIP: u32ToIP(net0 + 2),
-		}, nil
+		return a.subnet(idx), nil
 	}
 	return Subnet{}, fmt.Errorf("address pool exhausted (%d sandboxes); size the node block at 4 addresses per sandbox", a.slots-1)
 }
@@ -143,18 +140,28 @@ func (a *Allocator) Used() int {
 	return n
 }
 
-// Runner executes system commands; swapped for a recorder in tests and
-// dry-run mode so unprivileged hosts can run the full stack.
-type Runner interface {
-	Run(name string, args ...string) error
-	Output(name string, args ...string) ([]byte, error)
+// Reserve marks the /30 containing ip as in use, for a link that survived a
+// restart. It fails if the address is outside the block or already taken.
+func (a *Allocator) Reserve(ip net.IP) (Subnet, error) {
+	if !a.InBlock(ip) {
+		return Subnet{}, fmt.Errorf("address %s is outside the node block", ip)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	idx := int(ipToU32(ip)-ipToU32(a.base)) / 4
+	if idx == 0 || a.used[idx] {
+		return Subnet{}, fmt.Errorf("address %s is reserved or already in use", ip)
+	}
+	a.used[idx] = true
+	return a.subnet(idx), nil
 }
 
-type execRunner struct{}
-
-func (execRunner) Run(name string, args ...string) error { return runCmd(name, args...) }
-func (execRunner) Output(name string, args ...string) ([]byte, error) {
-	return outputCmd(name, args...)
+func (a *Allocator) subnet(idx int) Subnet {
+	// Full 32-bit add: a per-octet carry truncates for blocks wider than
+	// /16 -- and the plan's block is 100.64/10 -- so allocation #65536
+	// silently collided with #1.
+	net0 := ipToU32(a.base) + uint32(idx)*4
+	return Subnet{Network: u32ToIP(net0), HostIP: u32ToIP(net0 + 1), GuestIP: u32ToIP(net0 + 2)}
 }
 
 // Manager programs sandbox networks.
@@ -165,10 +172,36 @@ type Manager struct {
 	dryRun    bool
 	withTap   bool
 	mtu       int
+	bandwidth int      // Mbit/s per sandbox and direction, 0 = unlimited
+	newRules  []string // rendered policy for new connections
+
+	// ops serializes work on one sandbox. No other lock is held while
+	// commands that belong to a single sandbox run, so a slow or hung command
+	// delays that sandbox only.
+	ops keyedMutex
+
+	// mu guards in-memory state and is never held across a command: the
+	// gateway takes it for every preview request.
+	mu        sync.RWMutex
 	uplink    string
 	natReady  bool
-	mu        sync.Mutex
-	sandboxes map[string]*SandboxNet
+	sandboxes map[string]*SandboxNet // complete and routable
+	// leases holds every /30 whose link may still exist. It outlives the
+	// entry in sandboxes when a teardown fails: reissuing the address of a
+	// veth that is still there would route one tenant's traffic to another.
+	leases map[string]Subnet
+
+	// fwMu serializes changes to the table with the record of what is in it.
+	fwMu     sync.Mutex
+	policies map[string]*SandboxNet // sandboxes whose rules are in the table
+	blocked  []string
+	metered  bool // Counters is in use, so final readings are worth taking
+	// banked is what earlier incarnations of a sandbox's kernel counters held.
+	banked map[string]Counters
+	// final is the last reading taken before a teardown that has not succeeded
+	// yet. It is kept apart from banked because the counters may still exist:
+	// adding it there would bill the same bytes on every retry.
+	final map[string]Counters
 }
 
 type SandboxNet struct {
@@ -193,7 +226,17 @@ type Options struct {
 	// Uplink is the host interface egress is masqueraded out of. Empty means
 	// "discover the default route's interface".
 	Uplink string
-	DryRun bool
+	// Policy for new connections: PolicyOpen (also the empty value) or
+	// PolicyAllowlist. deniedCIDRs are unreachable under either.
+	Policy string
+	// Allow lists the destinations PolicyAllowlist opens.
+	Allow []AllowRule
+	// DNS lists the external resolvers sandboxes use. PolicyAllowlist opens
+	// port 53 to them. Nothing on the host answers DNS for a sandbox.
+	DNS []string
+	// BandwidthMbit limits each sandbox in each direction. 0 means unlimited.
+	BandwidthMbit int
+	DryRun        bool
 }
 
 func NewManager(blockCIDR string, dryRun bool) (*Manager, error) {
@@ -205,7 +248,17 @@ func NewManagerWithOptions(blockCIDR string, o Options) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	var r Runner = execRunner{}
+	newRules, err := newConnectionRules(o)
+	if err != nil {
+		return nil, err
+	}
+	if o.BandwidthMbit < 0 {
+		return nil, fmt.Errorf("bandwidth limit must not be negative, got %d", o.BandwidthMbit)
+	}
+	if o.Uplink != "" && !validIface(o.Uplink) {
+		return nil, fmt.Errorf("invalid uplink interface name %q", o.Uplink)
+	}
+	var r Runner = execRunner{timeout: commandTimeout}
 	if o.DryRun {
 		r = NewRecorder()
 	}
@@ -215,96 +268,134 @@ func NewManagerWithOptions(blockCIDR string, o Options) (*Manager, error) {
 	return &Manager{
 		run:       r,
 		alloc:     alloc,
-		blockCIDR: blockCIDR,
+		blockCIDR: alloc.cidr,
 		dryRun:    o.DryRun,
 		withTap:   o.WithTap,
 		mtu:       o.MTU,
+		bandwidth: o.BandwidthMbit,
+		newRules:  newRules,
 		uplink:    o.Uplink,
 		sandboxes: map[string]*SandboxNet{},
+		leases:    map[string]Subnet{},
+		policies:  map[string]*SandboxNet{},
+		banked:    map[string]Counters{},
+		final:     map[string]Counters{},
 	}, nil
 }
 
-// EnsureNodeEgress programs the node-wide egress path exactly once.
-//
-// None of this existed. The result was a network that looked healthy and was
-// not: ICMP crossed (the host's own rules let it), while DNS and every TCP
-// connection timed out. A sandbox that can ping but cannot resolve is worse
-// than one with no network, because the operator believes it works.
-//
-// Three separate things were missing:
+// EnsureNodeEgress programs the parts of the egress path that cannot live in
+// our own table. NAT does, see BaseRuleset. The other two are:
 //
 //  1. ip_forward. Off by default on most hosts; without it the veth is a
 //     dead end.
-//  2. NAT. Sandboxes carry RFC6598 addresses, which are not routable on the
-//     internet. Nothing anywhere masqueraded them, so no reply could ever
-//     come back.
-//  3. A FORWARD accept. On any host running ufw or Docker the filter FORWARD
-//     policy is DROP -- measured on this one -- and substrate's own nftables
-//     table cannot override it: every base chain on a hook runs, so one
-//     table's `policy accept` does not undo another's drop. The accept has to
-//     be programmed into the chain that is dropping.
+//  2. A FORWARD accept. On any host running ufw or Docker the filter FORWARD
+//     policy is DROP, and our own table cannot override it: every base chain
+//     on a hook runs, so one table's accept does not undo another's drop. The
+//     accept has to be in the chain that is dropping. This is the one place
+//     the package adds rules outside its table; they match only our
+//     interfaces and never replace or remove anything.
+//
+// Call it after EnsureBaseRuleset, so forwarding is never on without a policy.
 func (m *Manager) EnsureNodeEgress() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.natReady {
+	m.mu.RLock()
+	ready := m.natReady
+	m.mu.RUnlock()
+	if ready {
 		return nil
 	}
-	uplink := m.uplink
-	if uplink == "" {
-		var err error
-		if uplink, err = m.defaultUplink(); err != nil {
-			return err
-		}
-		m.uplink = uplink
+	ctx := context.Background()
+	uplink, err := m.resolveUplink(ctx)
+	if err != nil {
+		return err
 	}
-	if err := m.run.Run("sysctl", "-qw", "net.ipv4.ip_forward=1"); err != nil {
+	if _, err := m.run.Run(ctx, "", "sysctl", "-qw", "net.ipv4.ip_forward=1"); err != nil {
 		return fmt.Errorf("enable ip_forward: %w", err)
 	}
-	steps := [][]string{
-		{"-t", "nat", "-C", "POSTROUTING", "-s", m.blockCIDR, "-o", uplink, "-j", "MASQUERADE"},
-		{"-t", "nat", "-A", "POSTROUTING", "-s", m.blockCIDR, "-o", uplink, "-j", "MASQUERADE"},
-		{"-C", "FORWARD", "-s", m.blockCIDR, "-j", "ACCEPT"},
-		{"-I", "FORWARD", "1", "-s", m.blockCIDR, "-j", "ACCEPT"},
-		{"-C", "FORWARD", "-d", m.blockCIDR, "-j", "ACCEPT"},
-		{"-I", "FORWARD", "1", "-d", m.blockCIDR, "-j", "ACCEPT"},
+	ifaces := vethPrefix + "+" // iptables spells the wildcard "+"
+	accepts := [][]string{
+		{"-i", ifaces, "-s", m.blockCIDR, "-o", uplink, "-j", "ACCEPT"},
+		{"-i", uplink, "-d", m.blockCIDR, "-o", ifaces, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
 	}
-	// Each pair is check-then-add: -C succeeds when the rule is already there,
-	// which makes this idempotent across node restarts instead of stacking a
-	// duplicate rule on every boot.
-	for i := 0; i < len(steps); i += 2 {
-		if err := m.run.Run("iptables", steps[i]...); err == nil {
-			continue // already present
+	for _, match := range accepts {
+		// -C succeeds when the rule is already there, which keeps this from
+		// stacking a duplicate on every boot. -w waits for the xtables lock,
+		// which Docker holds while it starts.
+		check := append([]string{"-w", "5", "-C", "FORWARD"}, match...)
+		if _, err := m.run.Run(ctx, "", "iptables", check...); err == nil {
+			continue
 		}
-		if err := m.run.Run("iptables", steps[i+1]...); err != nil {
-			return fmt.Errorf("program egress rule %v: %w", steps[i+1], err)
+		insert := append([]string{"-w", "5", "-I", "FORWARD", "1"}, match...)
+		if _, err := m.run.Run(ctx, "", "iptables", insert...); err != nil {
+			return fmt.Errorf("accept sandbox forwarding: %w", err)
 		}
 	}
+	m.mu.Lock()
 	m.natReady = true
+	m.mu.Unlock()
 	return nil
 }
 
-// EnsureBaseRuleset programs the node-wide nftables table exactly once.
-//
-// BaseRuleset() has always returned the correct rules -- IMDS drop first, both
-// address families, the dispatch map -- and nothing anywhere ever ran them. The
-// per-sandbox chains jump from a map in a table that did not exist, so the
-// entire egress policy was unreachable even after this package was wired in.
-//
-// Idempotent: `nft add` on an existing table or chain is a no-op, and the
-// per-rule adds are re-run on every node boot, which is the same behaviour a
-// systemd unit would give.
+// EnsureBaseRuleset replaces the node-wide nftables table in one transaction,
+// keeping the policies of the sandboxes this Manager set up. Idempotent.
 func (m *Manager) EnsureBaseRuleset() error {
-	for _, rule := range BaseRuleset() {
-		if err := m.run.Run("nft", rule...); err != nil {
-			return fmt.Errorf("nft %v: %w", rule, err)
+	return m.rebuildTable(context.Background())
+}
+
+func (m *Manager) rebuildTable(ctx context.Context) error {
+	uplink, err := m.resolveUplink(ctx)
+	if err != nil {
+		return err
+	}
+	m.fwMu.Lock()
+	defer m.fwMu.Unlock()
+	// Replacing the table resets its counters, so carry the totals over. A
+	// missing table has none to lose and is the case this must repair.
+	var totals map[string]Counters
+	if m.metered && len(m.policies) > 0 {
+		if totals, err = m.readCounters(ctx); err != nil && !isNotFound(err) {
+			return fmt.Errorf("save counters: %w", err)
 		}
+	}
+	lines := BaseRuleset(nodePolicy{block: m.blockCIDR, uplink: uplink, newRules: m.newRules})
+	for _, id := range sortedKeys(m.policies) {
+		lines = append(lines, EgressRules(id, m.policies[id].GuestIP.String(), m.blockCIDR, uplink)...)
+	}
+	lines = append(lines, blockedRules(m.blocked)...)
+	if err := m.applyNFT(ctx, lines); err != nil {
+		return fmt.Errorf("program base ruleset: %w", err)
+	}
+	for id := range m.policies {
+		m.bank(id, totals[id])
 	}
 	return nil
 }
 
-// defaultUplink reports the interface the default route uses.
-func (m *Manager) defaultUplink() (string, error) {
-	out, err := m.run.Output("ip", "route", "show", "default")
+// applyNFT runs lines as one transaction: all of them take effect or none do.
+func (m *Manager) applyNFT(ctx context.Context, lines []string) error {
+	_, err := m.run.Run(ctx, strings.Join(lines, "\n")+"\n", "nft", "-f", "-")
+	return err
+}
+
+// resolveUplink reports the configured uplink, or the default route's interface.
+func (m *Manager) resolveUplink(ctx context.Context) (string, error) {
+	m.mu.RLock()
+	uplink := m.uplink
+	m.mu.RUnlock()
+	if uplink != "" {
+		return uplink, nil
+	}
+	uplink, err := m.defaultUplink(ctx)
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.uplink = uplink
+	return uplink, nil
+}
+
+func (m *Manager) defaultUplink(ctx context.Context) (string, error) {
+	out, err := m.run.Run(ctx, "", "ip", "route", "show", "default")
 	if err != nil {
 		return "", fmt.Errorf("find uplink: %w", err)
 	}
@@ -320,49 +411,73 @@ func (m *Manager) defaultUplink() (string, error) {
 	return "", fmt.Errorf("no default route: set network.uplink_interface")
 }
 
-const linkLocalGateway = "169.254.0.1"
+// The tap link inside an hv sandbox's namespace. The addresses are the same in
+// every sandbox so that they stay valid when a snapshot is restored; NAT in the
+// namespace maps them to the sandbox's own address. The guest must configure
+// TapGuestIP/30 with TapGatewayIP as its default route.
+const (
+	TapGatewayIP = "169.254.0.1"
+	TapGuestIP   = "169.254.0.2"
+)
 
-// Setup creates the netns + tap + veth + routes + nftables policy for one
-// sandbox. Idempotent-ish: fails loudly if the namespace already exists.
-func (m *Manager) Setup(sandboxID string) (*SandboxNet, error) {
+func (m *Manager) describe(sandboxID string, sub Subnet) *SandboxNet {
+	return &SandboxNet{
+		ID:        sandboxID,
+		Subnet:    sub,
+		GuestIP:   sub.GuestIP,
+		TapName:   tapName(sandboxID),
+		NSName:    nsPrefix + sandboxID,
+		VethHost:  vethHost(sandboxID),
+		VethPeer:  "vp" + shortID(sandboxID),
+		GatewayIP: sub.HostIP,
+	}
+}
+
+// Setup creates a fresh netns, veth, optional tap, bandwidth limit and firewall
+// policy for one sandbox.
+//
+// Anything left under this sandbox's names is removed first, including a
+// network this Manager set up earlier. Reusing one does not work: runsc takes
+// the address off the interface when it starts, so a second start in the same
+// namespace comes up with no network. Callers must therefore only call Setup
+// when no machine is running for the sandbox.
+func (m *Manager) Setup(sandboxID string) (_ *SandboxNet, err error) {
 	if !ids.ValidSandboxID(sandboxID) {
 		return nil, fmt.Errorf("refusing hostile sandbox id %q", sandboxID)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing, ok := m.sandboxes[sandboxID]; ok {
-		return existing, nil
+	defer m.ops.lock(sandboxID)()
+	ctx := context.Background()
+	uplink, err := m.resolveUplink(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if m.mtu <= 0 {
-		m.mtu = 1500
+	if err := m.remove(ctx, sandboxID); err != nil {
+		return nil, fmt.Errorf("clear leftover network: %w", err)
 	}
 	sub, err := m.alloc.Allocate()
 	if err != nil {
 		return nil, err
 	}
-	n := &SandboxNet{
-		ID:        sandboxID,
-		Subnet:    sub,
-		GuestIP:   sub.GuestIP,
-		TapName:   tapName(sandboxID),
-		NSName:    "sb-" + sandboxID,
-		VethHost:  "vb" + shortID(sandboxID),
-		VethPeer:  "vp" + shortID(sandboxID),
-		GatewayIP: sub.HostIP,
-	}
+	m.mu.Lock()
+	m.leases[sandboxID] = sub
+	m.mu.Unlock()
+	n := m.describe(sandboxID, sub)
 
 	// Everything created below is torn down together if ANY step fails.
-	// Setup's error path used to release only the IP address, leaving the
-	// netns, the tap, the veth pair and the host route behind — and there is
-	// no orphan sweeper anywhere, so a node that hit a transient failure
-	// accumulated dead namespaces until interface names or the address block
-	// ran out.
-	created := false
 	defer func() {
-		if !created {
-			m.cleanupPartial(n)
+		if err == nil {
+			return
+		}
+		if cerr := m.remove(ctx, sandboxID); cerr != nil {
+			err = fmt.Errorf("%w; rollback: %w", err, cerr)
 		}
 	}()
+
+	// The policy comes first: it matches by interface name, so it is in force
+	// from the first packet the interface carries.
+	if err := m.addPolicy(ctx, n, uplink); err != nil {
+		return nil, fmt.Errorf("program sandbox policy: %w", err)
+	}
 
 	// The point-to-point link. A /30 per sandbox, NOT a routed /32.
 	//
@@ -376,101 +491,178 @@ func (m *Manager) Setup(sandboxID string) (*SandboxNet, error) {
 		{"ip", "link", "set", n.VethPeer, "netns", n.NSName},
 		{"ip", "addr", "add", sub.HostIP.String() + "/30", "dev", n.VethHost},
 		{"ip", "link", "set", n.VethHost, "mtu", strconv.Itoa(m.mtu)},
-		{"ip", "link", "set", n.VethHost, "up"},
-		{"ip", "-n", n.NSName, "link", "set", "lo", "up"},
-		{"ip", "-n", n.NSName, "addr", "add", sub.GuestIP.String() + "/30", "dev", n.VethPeer},
-		{"ip", "-n", n.NSName, "link", "set", n.VethPeer, "mtu", strconv.Itoa(m.mtu)},
-		{"ip", "-n", n.NSName, "link", "set", n.VethPeer, "up"},
-		{"ip", "-n", n.NSName, "route", "add", "default", "via", sub.HostIP.String()},
+	}
+	// Before the link comes up, so there is no unlimited moment.
+	steps = append(steps, shapeCommands(n.VethHost, m.bandwidth)...)
+	steps = append(steps,
+		[]string{"ip", "link", "set", n.VethHost, "up"},
+		[]string{"ip", "-n", n.NSName, "link", "set", "lo", "up"},
+		[]string{"ip", "-n", n.NSName, "addr", "add", sub.GuestIP.String() + "/30", "dev", n.VethPeer},
+		[]string{"ip", "-n", n.NSName, "link", "set", n.VethPeer, "mtu", strconv.Itoa(m.mtu)},
+		[]string{"ip", "-n", n.NSName, "link", "set", n.VethPeer, "up"},
+		[]string{"ip", "-n", n.NSName, "route", "add", "default", "via", sub.HostIP.String()},
+	)
+	for _, c := range steps {
+		if _, err := m.run.Run(ctx, "", c[0], c[1:]...); err != nil {
+			return nil, err
+		}
 	}
 	// The tap is only for the hv tier: a Firecracker guest needs a tap to
 	// attach its virtio-net device to. The kernel (gVisor) tier attaches
 	// netstack straight to the veth and must NOT get one -- runsc would find
 	// two interfaces and pick unpredictably.
 	if m.withTap {
-		steps = append(steps,
-			// `ip link add <name> type tap` is NOT valid -- iproute2 answers
-			// "Unknown device type" -- so sandbox networking failed on its
-			// very first step on any real host. Taps are created with
-			// `ip tuntap`.
-			[]string{"ip", "-n", n.NSName, "tuntap", "add", "dev", n.TapName, "mode", "tap"},
-			[]string{"ip", "-n", n.NSName, "link", "set", n.TapName, "mtu", strconv.Itoa(m.mtu)},
-			[]string{"ip", "-n", n.NSName, "addr", "add", linkLocalGateway + "/30", "dev", n.TapName},
-			[]string{"ip", "-n", n.NSName, "link", "set", n.TapName, "up"},
-			// Route the guest's own address at the tap and forward inside the
-			// namespace, or nothing the VM sends can reach the veth uplink.
-			[]string{"ip", "netns", "exec", n.NSName, "sysctl", "-qw", "net.ipv4.ip_forward=1"},
-		)
-	}
-
-	for _, c := range steps {
-		if err := m.run.Run(c[0], c[1:]...); err != nil {
-			return nil, fmt.Errorf("%v: %w", c, err)
+		if err := m.addTap(ctx, n); err != nil {
+			return nil, fmt.Errorf("connect tap: %w", err)
 		}
 	}
 
-	// Policy is programmed against the HOST-SIDE veth: the tap lives inside
-	// the sandbox's netns, so a host-table iifname match on it never fires.
-	for _, rule := range EgressRules(n.VethHost, sub.GuestIP.String(), m.blockCIDR) {
-		if err := m.run.Run("nft", rule...); err != nil {
-			return nil, fmt.Errorf("nft rule %v: %w", rule, err)
-		}
-	}
-
-	created = true
+	m.mu.Lock()
 	m.sandboxes[sandboxID] = n
+	m.mu.Unlock()
 	return n, nil
 }
 
-// cleanupPartial undoes whatever Setup managed to create. Every step is
-// best-effort: the namespace may not exist, the route may not have been added.
-func (m *Manager) cleanupPartial(n *SandboxNet) {
-	for _, rule := range TeardownRules(n.VethHost) {
-		_ = m.run.Run("nft", rule...)
+// addTap creates the VM's tap and connects it to the veth. Forwarding alone is
+// not enough: the VM's address differs from the sandbox's, so without NAT its
+// packets are dropped as spoofed and previews reach the namespace, not the VM.
+func (m *Manager) addTap(ctx context.Context, n *SandboxNet) error {
+	nat := strings.Join(tapNATRules(n.VethPeer, n.GuestIP.String()), "\n") + "\n"
+	if _, err := m.run.Run(ctx, nat, "ip", "netns", "exec", n.NSName, "nft", "-f", "-"); err != nil {
+		return err
 	}
-	_ = m.run.Run("ip", "link", "del", n.VethHost)
-	_ = m.run.Run("ip", "netns", "del", n.NSName)
-	m.alloc.Release(n.GuestIP)
+	for _, c := range [][]string{
+		// `ip link add <name> type tap` is NOT valid -- iproute2 answers
+		// "Unknown device type". Taps are created with `ip tuntap`.
+		{"ip", "-n", n.NSName, "tuntap", "add", "dev", n.TapName, "mode", "tap"},
+		{"ip", "-n", n.NSName, "link", "set", n.TapName, "mtu", strconv.Itoa(m.mtu)},
+		{"ip", "-n", n.NSName, "addr", "add", TapGatewayIP + "/30", "dev", n.TapName},
+		{"ip", "-n", n.NSName, "link", "set", n.TapName, "up"},
+		{"ip", "netns", "exec", n.NSName, "sysctl", "-qw", "net.ipv4.ip_forward=1"},
+	} {
+		if _, err := m.run.Run(ctx, "", c[0], c[1:]...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
+// shapeCommands limits both directions on the host side of the veth, where the
+// guest cannot change it. The qdiscs die with the interface.
+func shapeCommands(dev string, mbit int) [][]string {
+	if mbit <= 0 {
+		return nil
+	}
+	rate := strconv.Itoa(mbit) + "mbit"
+	// A bucket must cover at least one timer tick (up to 10ms) of traffic or
+	// the configured rate cannot be reached.
+	burst := func(floor int) string { return strconv.Itoa(max(floor, mbit*1250)) }
+	return [][]string{
+		{"tc", "qdisc", "add", "dev", dev, "root", "tbf", "rate", rate, "burst", burst(256 << 10), "latency", "50ms"},
+		{"tc", "qdisc", "add", "dev", dev, "handle", "ffff:", "ingress"},
+		// The mtu is not the link's: a veth hands over unsegmented packets of
+		// up to 64 KiB, and the policer drops anything above its default 2 KiB.
+		{"tc", "filter", "add", "dev", dev, "parent", "ffff:", "protocol", "all", "prio", "1", "matchall",
+			"action", "police", "rate", rate, "burst", burst(1 << 20), "mtu", "128kb", "conform-exceed", "drop/ok"},
+	}
+}
+
+func (m *Manager) addPolicy(ctx context.Context, n *SandboxNet, uplink string) error {
+	m.fwMu.Lock()
+	defer m.fwMu.Unlock()
+	if err := m.applyNFT(ctx, EgressRules(n.ID, n.GuestIP.String(), m.blockCIDR, uplink)); err != nil {
+		return err
+	}
+	m.policies[n.ID] = n
+	return nil
+}
+
+func (m *Manager) removePolicy(ctx context.Context, sandboxID string) error {
+	m.fwMu.Lock()
+	defer m.fwMu.Unlock()
+	if m.metered && m.policies[sandboxID] != nil {
+		// Keep the traffic since the last sample. If this read fails it is
+		// lost: under-billing one interval beats leaving the network behind.
+		if live, err := m.readCounters(ctx); err == nil {
+			m.final[sandboxID] = m.final[sandboxID].atLeast(live[sandboxID])
+		}
+	}
+	// TeardownRules creates whatever is missing, so "not found" can only mean
+	// the whole table is gone, and the policy with it.
+	if err := m.applyNFT(ctx, TeardownRules(sandboxID)); err != nil && !isNotFound(err) {
+		return err
+	}
+	// Only now are the kernel's counters certain to be gone.
+	m.bank(sandboxID, Counters{})
+	delete(m.policies, sandboxID)
+	return nil
+}
+
+// bank carries a sandbox's traffic over once its kernel counters are gone. live
+// is their last reading. A teardown that reported a failure may have removed
+// them all the same, and then only final still knows what they held.
+func (m *Manager) bank(sandboxID string, live Counters) {
+	if total := m.final[sandboxID].atLeast(live); total != (Counters{}) {
+		m.banked[sandboxID] = m.banked[sandboxID].add(total)
+	}
+	delete(m.final, sandboxID)
+}
+
+// remove deletes everything that can exist under a sandbox's names, known to
+// this Manager or not. The caller holds the sandbox's ops lock.
+//
+// The address is released only when everything is gone. On failure the lease
+// stays, and calling Teardown or Setup again retries.
+func (m *Manager) remove(ctx context.Context, sandboxID string) error {
+	m.mu.Lock()
+	delete(m.sandboxes, sandboxID) // stop routing previews first
+	m.mu.Unlock()
+
+	var errs []error
+	// Deleting the namespace only drops its name while a process is still in
+	// it, so the host end of the veth is deleted explicitly.
+	for _, c := range [][]string{
+		{"ip", "link", "del", vethHost(sandboxID)},
+		{"ip", "netns", "del", nsPrefix + sandboxID},
+	} {
+		if _, err := m.run.Run(ctx, "", c[0], c[1:]...); err != nil && !isNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	// Last, so the interface never exists without its policy.
+	if err := m.removePolicy(ctx, sandboxID); err != nil {
+		errs = append(errs, fmt.Errorf("remove sandbox policy: %w", err))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sub, ok := m.leases[sandboxID]; ok {
+		m.alloc.Release(sub.GuestIP)
+		delete(m.leases, sandboxID)
+	}
+	return nil
+}
+
+// Teardown removes a sandbox's network. It succeeds when nothing is left,
+// whether or not this Manager created it.
 func (m *Manager) Teardown(sandboxID string) error {
 	if !ids.ValidSandboxID(sandboxID) {
 		return fmt.Errorf("refusing hostile sandbox id %q", sandboxID)
 	}
-	m.mu.Lock()
-	n, ok := m.sandboxes[sandboxID]
-	if !ok {
-		m.mu.Unlock()
-		return nil
-	}
-	delete(m.sandboxes, sandboxID)
-	m.mu.Unlock()
-
-	// Unhook the policy FIRST. Per-sandbox rules used to be appended straight
-	// into the shared forward chain and never removed, so the chain grew for
-	// the life of the node and a later sandbox reusing an interface name
-	// inherited a dead tenant's rules.
-	for _, rule := range TeardownRules(n.VethHost) {
-		_ = m.run.Run("nft", rule...)
-	}
-	if m.withTap {
-		_ = m.run.Run("ip", "-n", n.NSName, "link", "del", n.TapName)
-	}
-	// Deleting the namespace takes the veth peer with it, and a veth pair dies
-	// together — but delete the host end explicitly too, in case the namespace
-	// was already gone.
-	_ = m.run.Run("ip", "link", "del", n.VethHost)
-	err := m.run.Run("ip", "netns", "del", n.NSName)
-	m.alloc.Release(n.GuestIP)
-	return err
+	defer m.ops.lock(sandboxID)()
+	return m.remove(context.Background(), sandboxID)
 }
 
 func (m *Manager) Get(sandboxID string) (*SandboxNet, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	n, ok := m.sandboxes[sandboxID]
 	return n, ok
 }
+
+const nsPrefix = "sb-"
 
 func tapName(id string) string { return "tap" + shortID(id) }
 
@@ -479,4 +671,54 @@ func shortID(id string) string {
 		id = id[len(id)-8:]
 	}
 	return id
+}
+
+// validIface accepts what the kernel does, minus characters that would need
+// escaping in a ruleset.
+func validIface(name string) bool {
+	if name == "" || len(name) > 15 {
+		return false
+	}
+	return !strings.ContainsFunc(name, func(r rune) bool {
+		return r <= ' ' || r > '~' || strings.ContainsRune(`"\/*+`, r)
+	})
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
+}
+
+// keyedMutex is one mutex per key, kept only while someone uses it.
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*keyLock
+}
+
+type keyLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lock blocks until the key is free and returns the unlock function.
+func (k *keyedMutex) lock(key string) func() {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = map[string]*keyLock{}
+	}
+	l := k.locks[key]
+	if l == nil {
+		l = &keyLock{}
+		k.locks[key] = l
+	}
+	l.refs++
+	k.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if l.refs--; l.refs == 0 {
+			delete(k.locks, key)
+		}
+	}
 }

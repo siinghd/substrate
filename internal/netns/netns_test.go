@@ -35,13 +35,8 @@ func TestAllocatorExhaustionAndRelease(t *testing.T) {
 
 func TestSetupTeardownDryRun(t *testing.T) {
 	rec := NewRecorder()
-	mgr := &Manager{
-		run:       rec,
-		alloc:     mustAlloc(t),
-		blockCIDR: "100.64.0.0/22",
-		withTap:   true, // hv topology: veth uplink plus a tap for the VM
-		sandboxes: map[string]*SandboxNet{},
-	}
+	// hv topology: veth uplink plus a tap for the VM
+	mgr := testManager(t, rec, Options{WithTap: true})
 
 	n, err := mgr.Setup("sb_test123456789")
 	if err != nil {
@@ -52,11 +47,16 @@ func TestSetupTeardownDryRun(t *testing.T) {
 	}
 
 	cmds := rec.Commands()
-	if len(cmds) == 0 || !strings.HasPrefix(cmds[0], "ip netns add") {
-		t.Fatalf("first command should create netns: %v", cmds[:2])
-	}
-
+	// Leftovers are cleared and the policy is in force before anything that
+	// carries packets exists.
 	joined := strings.Join(cmds, "\n")
+	inOrder(t, joined,
+		"ip link del "+n.VethHost,
+		"ip netns del "+n.NSName,
+		`"`+n.VethHost+`" : jump `+SandboxChain(n.ID),
+		"ip netns add "+n.NSName,
+		"ip link add "+n.VethHost,
+		"ip link set "+n.VethHost+" up")
 	// A /30 per sandbox, not a routed /32. gVisor's netstack cannot
 	// source-select from a /32: the sandbox gets ICMP and answers "Network
 	// unreachable" to every TCP connect and UDP send.
@@ -81,7 +81,7 @@ func TestSetupTeardownDryRun(t *testing.T) {
 	if strings.Contains(joined, `iifname "`+n.TapName+`"`) {
 		t.Fatalf("policy matches the tap, which is not visible in the host namespace:\n%s", joined)
 	}
-	chain := SandboxChain(n.VethHost)
+	chain := SandboxChain(n.ID)
 	if !strings.Contains(joined, `"`+n.VethHost+`" : jump `+chain) {
 		t.Fatalf("policy is never dispatched from the host-side interface:\n%s", joined)
 	}
@@ -114,7 +114,7 @@ func TestSetupTeardownDryRun(t *testing.T) {
 	// appended to the shared forward chain and never removed, so they outlived
 	// the sandbox and a later one reusing the interface name inherited them.
 	joinedDown := strings.Join(teardown, "\n")
-	if !strings.Contains(joinedDown, "delete chain inet "+Table+" "+SandboxChain(n.VethHost)) {
+	if !strings.Contains(joinedDown, "delete chain inet "+Table+" "+SandboxChain(n.ID)) {
 		t.Fatalf("teardown leaves the sandbox's firewall chain behind:\n%s", joinedDown)
 	}
 }
@@ -125,7 +125,7 @@ func TestSetupTeardownDryRun(t *testing.T) {
 // failure accumulated dead namespaces until names or addresses ran out.
 func TestSetupRollbackRemovesEverything(t *testing.T) {
 	rec := NewRecorder()
-	mgr := &Manager{run: rec, alloc: mustAlloc(t), blockCIDR: "100.64.0.0/22", withTap: true, sandboxes: map[string]*SandboxNet{}}
+	mgr := testManager(t, rec, Options{WithTap: true})
 	// Fail at the very last step, so everything before it exists.
 	rec.fail["ip -n sb-sb_test123456789 route add default via 100.64.0.5"] = true
 
@@ -133,10 +133,13 @@ func TestSetupRollbackRemovesEverything(t *testing.T) {
 		t.Fatal("expected injected failure")
 	}
 	joined := strings.Join(rec.Commands(), "\n")
+	// Setup clears leftovers with the same commands before it creates anything;
+	// only the ones after the creation are the rollback.
+	_, joined, _ = strings.Cut(joined, "ip netns add ")
 	for _, want := range []string{
 		"ip netns del sb-sb_test123456789",
-		"ip link del vb23456789",
-		"nft delete chain inet " + Table + " sb_23456789",
+		"ip link del " + vethHost("sb_test123456789"),
+		"nft delete chain inet " + Table + " " + SandboxChain("sb_test123456789"),
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("rollback did not run %q; the resource leaks:\n%s", want, joined)
@@ -152,8 +155,8 @@ func TestSetupRollbackRemovesEverything(t *testing.T) {
 
 func TestSetupRollbackOnFailure(t *testing.T) {
 	rec := NewRecorder()
-	mgr := &Manager{run: rec, alloc: mustAlloc(t), sandboxes: map[string]*SandboxNet{}}
-	rec.fail["ip link add vb23456789 type veth peer name vp23456789"] = true
+	mgr := testManager(t, rec, Options{})
+	rec.fail["ip link add "+vethHost("sb_test123456789")+" type veth peer name vp23456789"] = true
 	before := mgr.alloc.Used()
 	if _, err := mgr.Setup("sb_test123456789"); err == nil {
 		t.Fatal("expected injected failure")
@@ -163,13 +166,51 @@ func TestSetupRollbackOnFailure(t *testing.T) {
 	}
 }
 
-func mustAlloc(t *testing.T) *Allocator {
+func testManager(t *testing.T, r Runner, o Options) *Manager {
 	t.Helper()
-	a, err := NewAllocator("100.64.0.0/22")
+	o.Uplink = "eth0"
+	m, err := NewManagerWithOptions("100.64.0.0/22", o)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return a
+	m.run = r
+	return m
+}
+
+func testBase(t *testing.T, o Options) []string {
+	t.Helper()
+	newRules, err := newConnectionRules(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return BaseRuleset(nodePolicy{block: "100.64.0.0/22", uplink: "eth0", newRules: newRules})
+}
+
+const testID = "sb_testabcdef123"
+
+func testEgress() []string { return EgressRules(testID, "100.64.0.7", "100.64.0.0/22", "eth0") }
+
+// chainBody returns the rules appended to one chain, in order.
+func chainBody(lines []string, chain string) []string {
+	var out []string
+	for _, l := range lines {
+		if body, ok := strings.CutPrefix(l, "add rule inet "+Table+" "+chain+" "); ok {
+			out = append(out, body)
+		}
+	}
+	return out
+}
+
+func inOrder(t *testing.T, text string, wants ...string) {
+	t.Helper()
+	rest := text
+	for _, w := range wants {
+		_, after, ok := strings.Cut(rest, w)
+		if !ok {
+			t.Fatalf("%q is missing or out of order in:\n%s", w, text)
+		}
+		rest = after
+	}
 }
 
 func contains(list []string, s string) bool {
@@ -187,18 +228,16 @@ func contains(list []string, s string) bool {
 // would have kept passing if a rule were inserted between the chain creation
 // and the drop.
 func TestBaseRulesetOrdering(t *testing.T) {
-	rs := BaseRuleset()
-	var firstForwardRule []string
-	for _, c := range rs {
-		if len(c) >= 5 && c[0] == "add" && c[1] == "rule" && c[4] == "forward" {
-			firstForwardRule = c
+	joined := ""
+	for _, line := range testBase(t, Options{}) {
+		if strings.HasPrefix(line, "add rule inet "+Table+" forward ") {
+			joined = line
 			break
 		}
 	}
-	if firstForwardRule == nil {
+	if joined == "" {
 		t.Fatal("base ruleset appends no rule to the forward chain at all")
 	}
-	joined := strings.Join(firstForwardRule, " ")
 	if !strings.Contains(joined, "169.254.0.0/16") || !strings.Contains(joined, "drop") {
 		t.Fatalf("IMDS drop must be the first forward rule; got %q", joined)
 	}
@@ -208,10 +247,7 @@ func TestBaseRulesetOrdering(t *testing.T) {
 // every filter used to be an IPv4 `ip daddr` match and the accepts had no
 // family qualifier — v6 traffic passed unfiltered, metadata addresses included.
 func TestBaseRulesetCoversIPv6(t *testing.T) {
-	joined := ""
-	for _, c := range BaseRuleset() {
-		joined += strings.Join(c, " ") + "\n"
-	}
+	joined := strings.Join(testBase(t, Options{}), "\n")
 	for _, want := range []string{"ip6 daddr fe80::/10 drop", "ip6 daddr fd00:ec2::/64 drop"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("base ruleset is missing %q; IPv6 forwarding is unfiltered", want)
@@ -223,15 +259,11 @@ func TestBaseRulesetCoversIPv6(t *testing.T) {
 // netns, so a host-table `iifname "tap…"` match can never fire. Matching the
 // tap made the ENTIRE per-sandbox policy inert.
 func TestEgressRulesTargetTheHostSideInterface(t *testing.T) {
-	rules := EgressRules("vbabcdef12", "100.64.0.7", "100.64.0.0/22")
-	joined := ""
-	for _, c := range rules {
-		joined += strings.Join(c, " ") + "\n"
-	}
+	joined := strings.Join(testEgress(), "\n")
 	if strings.Contains(joined, "tap") {
 		t.Errorf("policy still references a tap interface, which is not visible in the host namespace:\n%s", joined)
 	}
-	if !strings.Contains(joined, `"vbabcdef12" : jump sb_abcdef12`) {
+	if !strings.Contains(joined, `"`+vethHost(testID)+`" : jump `+SandboxChain(testID)) {
 		t.Errorf("policy is never dispatched from the host-side interface:\n%s", joined)
 	}
 }
@@ -240,14 +272,7 @@ func TestEgressRulesTargetTheHostSideInterface(t *testing.T) {
 // not actually provide.
 func TestEgressRulesEnforceIsolation(t *testing.T) {
 	const block = "100.64.0.0/22"
-	rules := EgressRules("vbabcdef12", "100.64.0.7", block)
-
-	var chainRules []string
-	for _, c := range rules {
-		if len(c) >= 5 && c[0] == "add" && c[1] == "rule" {
-			chainRules = append(chainRules, strings.Join(c[5:], " "))
-		}
-	}
+	chainRules := chainBody(testEgress(), SandboxChain(testID))
 	idx := func(sub string) int {
 		for i, r := range chainRules {
 			if strings.Contains(r, sub) {
@@ -274,9 +299,12 @@ func TestEgressRulesEnforceIsolation(t *testing.T) {
 	}
 
 	// The drops must precede the rate-limited accept, or they never apply.
-	accept := idx("limit rate")
-	if accept < 0 {
-		t.Fatal("no rate-limited accept")
+	// The rate limit drops what exceeds it and the node policy, in a chain of
+	// its own, accepts the rest.
+	accept := idx("jump " + newConns)
+	limit := idx("limit rate over")
+	if accept < 0 || limit < 0 || limit > accept {
+		t.Fatalf("new connections are not rate limited before they are accepted (limit %d, accept %d)", limit, accept)
 	}
 	if peer > accept {
 		t.Errorf("peer isolation (rule %d) comes after the accept (rule %d): it never applies", peer, accept)
@@ -289,11 +317,8 @@ func TestEgressRulesEnforceIsolation(t *testing.T) {
 // TestTeardownRulesRemoveEverything: per-sandbox rules used to be appended to
 // the shared forward chain and never removed.
 func TestTeardownRulesRemoveEverything(t *testing.T) {
-	joined := ""
-	for _, c := range TeardownRules("vbabcdef12") {
-		joined += strings.Join(c, " ") + "\n"
-	}
-	for _, want := range []string{"delete element", "delete chain inet substrate sb_abcdef12"} {
+	joined := strings.Join(TeardownRules(testID), "\n")
+	for _, want := range []string{"delete element", "delete chain inet substrate " + SandboxChain(testID)} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("teardown is missing %q; the policy outlives the sandbox:\n%s", want, joined)
 		}
@@ -309,13 +334,7 @@ func TestTeardownRulesRemoveEverything(t *testing.T) {
 // host cannot see went unnoticed — nothing anywhere reported whether it had
 // ever fired.
 func TestSecurityDropsAreCounted(t *testing.T) {
-	joined := ""
-	for _, c := range BaseRuleset() {
-		joined += strings.Join(c, " ") + "\n"
-	}
-	for _, c := range EgressRules("vbabcdef12", "100.64.0.7", "100.64.0.0/22") {
-		joined += strings.Join(c, " ") + "\n"
-	}
+	joined := strings.Join(append(testBase(t, Options{}), testEgress()...), "\n")
 	for _, want := range []string{
 		"169.254.0.0/16 counter drop",
 		"saddr != 100.64.0.7 counter drop",

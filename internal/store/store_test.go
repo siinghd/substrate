@@ -2,24 +2,13 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
-func testStore(t *testing.T) Store {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "test.db")
-	s, err := OpenSQLite(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.Close() })
-	return s
-}
+func TestOrgProjectKeyCRUD(t *testing.T) { eachDialect(t, testOrgProjectKeyCRUD) }
 
-func TestOrgProjectKeyCRUD(t *testing.T) {
-	s := testStore(t)
+func testOrgProjectKeyCRUD(t *testing.T, s Store) {
 	ctx := context.Background()
 
 	org := &Org{ID: "org_1", Name: "acme", CreatedAt: time.Now()}
@@ -60,8 +49,9 @@ func TestOrgProjectKeyCRUD(t *testing.T) {
 	}
 }
 
-func TestSandboxLifecycle(t *testing.T) {
-	s := testStore(t)
+func TestSandboxLifecycle(t *testing.T) { eachDialect(t, testSandboxLifecycle) }
+
+func testSandboxLifecycle(t *testing.T, s Store) {
 	ctx := context.Background()
 	now := time.Now()
 	started := now.Add(time.Second)
@@ -113,8 +103,9 @@ func TestSandboxLifecycle(t *testing.T) {
 	}
 }
 
-func TestPortsAndExecsAndSnapshots(t *testing.T) {
-	s := testStore(t)
+func TestPortsAndExecsAndSnapshots(t *testing.T) { eachDialect(t, testPortsAndExecsAndSnapshots) }
+
+func testPortsAndExecsAndSnapshots(t *testing.T, s Store) {
 	ctx := context.Background()
 
 	if err := s.UpsertPort(ctx, "sb_1", PortMapping{Port: 3000, Proto: "tcp", Public: false, Token: "t1"}); err != nil {
@@ -171,8 +162,9 @@ func TestPortsAndExecsAndSnapshots(t *testing.T) {
 
 func nowPtr() *time.Time { t := time.Now(); return &t }
 
-func TestEventsAndUsage(t *testing.T) {
-	s := testStore(t)
+func TestEventsAndUsage(t *testing.T) { eachDialect(t, testEventsAndUsage) }
+
+func testEventsAndUsage(t *testing.T, s Store) {
 	ctx := context.Background()
 
 	for i, typ := range []string{"created", "running", "paused"} {
@@ -216,7 +208,10 @@ func TestEventsAndUsage(t *testing.T) {
 // compute COUNT(running)*60 while the sampler emitted every 15s, billing every
 // customer 4x their actual runtime.
 func TestUsageRollupHonoursSampleInterval(t *testing.T) {
-	s := testStore(t)
+	eachDialect(t, testUsageRollupHonoursSampleInterval)
+}
+
+func testUsageRollupHonoursSampleInterval(t *testing.T, s Store) {
 	ctx := context.Background()
 	base := time.Now().Add(-time.Hour)
 
@@ -244,8 +239,9 @@ func TestUsageRollupHonoursSampleInterval(t *testing.T) {
 
 // TestUsageSampleIntervalDefaults: a sample written without an explicit
 // interval still bills at the documented default rather than zero.
-func TestUsageSampleIntervalDefaults(t *testing.T) {
-	s := testStore(t)
+func TestUsageSampleIntervalDefaults(t *testing.T) { eachDialect(t, testUsageSampleIntervalDefaults) }
+
+func testUsageSampleIntervalDefaults(t *testing.T, s Store) {
 	ctx := context.Background()
 	base := time.Now().Add(-time.Hour)
 	if err := s.InsertUsageSample(ctx, UsageSample{
@@ -265,3 +261,14 @@ func TestUsageSampleIntervalDefaults(t *testing.T) {
 }
 
 func EventID(i int) string { return "ev_" + string(rune('a'+i)) }
+
+// TestCommitsSurviveAPowerCut: under synchronous(NORMAL) an acknowledged destroy
+// or key revocation could be undone. 2 is FULL.
+func TestCommitsSurviveAPowerCut(t *testing.T) {
+	s := openTestSQLite(t).(*sqlStore)
+	var level int
+	must(t, s.db.QueryRow(`PRAGMA synchronous`).Scan(&level))
+	if level != 2 {
+		t.Fatalf("synchronous = %d on the write connection, want 2 (FULL)", level)
+	}
+}

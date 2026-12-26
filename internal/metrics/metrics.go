@@ -6,6 +6,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -29,6 +30,14 @@ type Sampler struct {
 
 	mu      sync.Mutex
 	pending []store.UsageSample
+	net     *NetMeter
+	proc    *ProcResolver
+	tier    string
+	// stamped is when samples were last taken. Later samples get a later time.
+	stamped time.Time
+	// storing is the time of the oldest sample of the batch that flush is
+	// writing; zero when there is none.
+	storing time.Time
 }
 
 type CgroupStats struct {
@@ -39,7 +48,9 @@ type CgroupStats struct {
 }
 
 func NewSampler(st store.Store, log *logging.Logger) *Sampler {
-	return &Sampler{store: st, log: log, interval: 15 * time.Second, rollup: time.Minute}
+	// Whatever an earlier process measured is in the store or lost, so this
+	// sampler holds nothing from before now.
+	return &Sampler{store: st, log: log, interval: 15 * time.Second, rollup: time.Minute, tier: "unknown", stamped: time.Now()}
 }
 
 // SetCgroupResolver overrides stats sourcing (tests / process-tier fallback).
@@ -49,6 +60,29 @@ func (s *Sampler) SetCgroupResolver(fn func(sandboxID string) *CgroupStats) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cgroupFn = fn
+}
+
+// SetProcResolver takes CPU and memory from r, including the last CPU of
+// sandboxes that have stopped since the previous tick.
+func (s *Sampler) SetProcResolver(r *ProcResolver) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cgroupFn, s.proc = r.Stats, r
+}
+
+// SetNetMeter adds network byte counts to the samples. Without one, egress is
+// recorded as zero and must not be priced.
+func (s *Sampler) SetNetMeter(m *NetMeter) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.net = m
+}
+
+// SetTier labels this node's sampling metrics with its isolation tier.
+func (s *Sampler) SetTier(tier string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tier = tier
 }
 
 var (
@@ -130,7 +164,7 @@ var (
 	}, []string{"tier", "outcome"})
 	countSandboxStops = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "substrate", Name: "sandbox_stops_total",
-		Help: "Sandbox stops by isolation tier and reason (killed | exited)",
+		Help: "Sandbox stops by isolation tier and reason (killed | exited | paused)",
 	}, []string{"tier", "reason"})
 	countDriverErrors = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "substrate", Name: "driver_errors_total",
@@ -174,15 +208,13 @@ func (s *Sampler) Run(ctx context.Context, resolve LiveResolver, attr func(id st
 			// fail every insert and silently drop billing samples on every
 			// restart. Flush under a fresh, short-lived context.
 			flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			s.collectFinal(attr)
 			s.flush(flushCtx)
 			cancel()
 			return
 		case <-tick.C:
-			now := time.Now()
+			now := s.stamp()
 			live := resolve.LiveIDs()
-			if len(live) == 0 {
-				continue
-			}
 			// Batch attribution once per tick instead of per-sandbox queries.
 			attrs := make(map[string][2]string, len(live))
 			for _, id := range live {
@@ -205,8 +237,26 @@ func (s *Sampler) Run(ctx context.Context, resolve LiveResolver, attr func(id st
 			// Snapshot the resolver under the lock (SetCgroupResolver writes
 			// it under the same lock), then release it for the whole sweep.
 			s.mu.Lock()
-			fn := s.cgroupFn
+			fn, net, proc, tier := s.cgroupFn, s.net, s.proc, s.tier
 			s.mu.Unlock()
+			var owed map[string]int64
+			if proc != nil {
+				owed = proc.DrainFinal()
+			}
+			var moved map[string]NetBytes
+			if net != nil {
+				// Bounded: residency must still be sampled if nft hangs.
+				netCtx, cancel := context.WithTimeout(ctx, s.interval)
+				var err error
+				moved, err = net.Collect(netCtx)
+				cancel()
+				if err != nil {
+					countNetReadErrors.Inc()
+					if s.log != nil {
+						s.log.Warn("network counters unreadable; egress will be caught up later", "err", err.Error())
+					}
+				}
+			}
 			batch := make([]store.UsageSample, 0, len(live))
 			for _, id := range live {
 				var cs *CgroupStats
@@ -214,13 +264,21 @@ func (s *Sampler) Run(ctx context.Context, resolve LiveResolver, attr func(id st
 					cs = fn(id)
 				}
 				if cs == nil {
-					continue
+					// The sandbox is live and holds its resources whether or not
+					// we can measure them. Skipping it here made every sandbox
+					// of a tier without a tracked pid free of charge.
+					countUsageMissing.WithLabelValues(tier).Inc()
+					cs = &CgroupStats{}
 				}
 				a := attrs[id]
+				b := moved[id]
+				delete(moved, id)
+				lastCPU := owed[id] // of an earlier run of the same sandbox
+				delete(owed, id)
 				batch = append(batch, store.UsageSample{
 					SandboxID: id, TS: now,
-					CPUUS: cs.CPUUS, MemPeakKB: cs.MemPeakKB,
-					RxBytes: cs.RxBytes, TxBytes: cs.TxBytes,
+					CPUUS: cs.CPUUS + lastCPU, MemPeakKB: cs.MemPeakKB,
+					RxBytes: cs.RxBytes + int64(b.RxBytes), TxBytes: cs.TxBytes + int64(b.TxBytes),
 					Running: true, ProjectID: a[0], ExternalUserID: a[1],
 					// Each sample carries the span it accounts for, so billing
 					// never has to assume a cadence (it used to assume 60s
@@ -228,6 +286,7 @@ func (s *Sampler) Run(ctx context.Context, resolve LiveResolver, attr func(id st
 					IntervalS: intervalSeconds(s.interval),
 				})
 			}
+			batch = append(batch, finalSamples(moved, owed, now, attr)...)
 			s.mu.Lock()
 			s.pending = append(s.pending, batch...)
 			s.mu.Unlock()
@@ -235,6 +294,118 @@ func (s *Sampler) Run(ctx context.Context, resolve LiveResolver, attr func(id st
 			s.flush(ctx)
 		}
 	}
+}
+
+// finalSamples bills the last bytes and CPU microseconds of sandboxes that have
+// since stopped. They are not Running: their time was sampled while they lived.
+// Each gets one sample, because the ledger keeps one per sandbox and instant.
+func finalSamples(moved map[string]NetBytes, cpu map[string]int64, now time.Time, attr func(id string) (string, string)) []store.UsageSample {
+	ids := map[string]bool{}
+	for id := range moved {
+		ids[id] = true
+	}
+	for id := range cpu {
+		ids[id] = true
+	}
+	var out []store.UsageSample
+	for id := range ids {
+		projectID, extUser := attr(id)
+		out = append(out, store.UsageSample{
+			SandboxID: id, TS: now, CPUUS: cpu[id],
+			RxBytes: int64(moved[id].RxBytes), TxBytes: int64(moved[id].TxBytes),
+			ProjectID: projectID, ExternalUserID: extUser,
+		})
+	}
+	return out
+}
+
+// collectFinal picks up what sandboxes stopped since the last tick used, which
+// at shutdown is all of them.
+func (s *Sampler) collectFinal(attr func(id string) (string, string)) {
+	s.mu.Lock()
+	net, proc := s.net, s.proc
+	s.mu.Unlock()
+	var moved map[string]NetBytes
+	var cpu map[string]int64
+	if net != nil {
+		moved = net.Drain()
+	}
+	if proc != nil {
+		cpu = proc.DrainFinal()
+	}
+	s.addFinal(moved, cpu, attr)
+}
+
+func (s *Sampler) addFinal(moved map[string]NetBytes, cpu map[string]int64, attr func(id string) (string, string)) {
+	extra := finalSamples(moved, cpu, s.stamp(), attr)
+	s.mu.Lock()
+	s.pending = append(s.pending, extra...)
+	s.mu.Unlock()
+}
+
+// Finish stores what Run could not: readings taken after it ended, and samples
+// that the store refused. It retries until ctx ends. Call it once Run has
+// returned; two readers would each see part of the network counters.
+func (s *Sampler) Finish(ctx context.Context) error {
+	s.mu.Lock()
+	net, proc := s.net, s.proc
+	s.mu.Unlock()
+	var moved map[string]NetBytes
+	var cpu map[string]int64
+	var readErr error
+	if net != nil {
+		moved, readErr = net.Collect(ctx)
+	}
+	if proc != nil {
+		cpu = proc.DrainFinal()
+	}
+	// The store fills in who a sample belongs to.
+	s.addFinal(moved, cpu, func(string) (string, string) { return "", "" })
+	for {
+		err := s.flush(ctx)
+		if err == nil {
+			return readErr
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(readErr, err)
+		case <-time.After(finishRetry):
+		}
+	}
+}
+
+const finishRetry = 500 * time.Millisecond
+
+// stamp returns the time for a new set of samples. It is never the same
+// millisecond twice: the ledger keeps one sample per sandbox and millisecond, and
+// would drop the second.
+func (s *Sampler) stamp() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	// A clock that was set back by more than this has left the old times behind.
+	const step = 10
+	if ahead := s.stamped.UnixMilli() - now.UnixMilli(); ahead >= 0 && ahead < step {
+		now = s.stamped.Add(time.Millisecond)
+	}
+	s.stamped = now
+	return now
+}
+
+// StoredThrough returns a time up to which every sample is in the store. It
+// stands still while the store refuses samples. A final reading that has no
+// sample yet was taken after the last round, and will be stamped later still.
+func (s *Sampler) StoredThrough() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	oldest := s.stamped // the samples of this round may still be on their way
+	if !s.storing.IsZero() && s.storing.Before(oldest) {
+		oldest = s.storing
+	}
+	if len(s.pending) > 0 && s.pending[0].TS.Before(oldest) {
+		oldest = s.pending[0].TS
+	}
+	return oldest.Add(-time.Millisecond)
 }
 
 // intervalSeconds rounds the sampler cadence to whole seconds, never below 1:
@@ -247,13 +418,16 @@ func intervalSeconds(d time.Duration) int64 {
 	return n
 }
 
-func (s *Sampler) flush(ctx context.Context) {
+func (s *Sampler) flush(ctx context.Context) error {
 	s.mu.Lock()
 	batch := s.pending
 	s.pending = nil
+	if len(batch) > 0 {
+		s.storing = batch[0].TS
+	}
 	s.mu.Unlock()
 	if len(batch) == 0 {
-		return
+		return nil
 	}
 	// One batched statement per 100 rows. On failure the samples go back to
 	// the head of the pending queue so a transient store blip does not lose
@@ -271,6 +445,7 @@ func (s *Sampler) flush(ctx context.Context) {
 		}
 		s.mu.Lock()
 		s.pending = append(batch, s.pending...)
+		s.storing = time.Time{}
 		if over := len(s.pending) - maxPendingSamples; over > 0 {
 			s.pending = s.pending[over:]
 			countUsageDropped.Add(float64(over))
@@ -282,11 +457,13 @@ func (s *Sampler) flush(ctx context.Context) {
 		gaugeUsagePending.Set(float64(len(s.pending)))
 		s.mu.Unlock()
 		countUsageFlushErrors.Inc()
-		return
+		return err
 	}
 	s.mu.Lock()
+	s.storing = time.Time{}
 	gaugeUsagePending.Set(float64(len(s.pending)))
 	s.mu.Unlock()
+	return nil
 }
 
 // maxPendingSamples bounds the in-memory billing buffer. At the design centre
@@ -303,6 +480,14 @@ var (
 		Namespace: "substrate", Name: "usage_flush_errors_total",
 		Help: "Failed usage-ledger flushes",
 	})
+	countUsageMissing = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "substrate", Name: "usage_samples_missing_total",
+		Help: "Samples of live sandboxes recorded without CPU or memory because neither could be read",
+	}, []string{"tier"})
+	countNetReadErrors = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: "substrate", Name: "usage_net_read_errors_total",
+		Help: "Failed reads of the per-sandbox network counters",
+	})
 	gaugeUsagePending = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: "substrate", Name: "usage_samples_pending",
 		Help: "Billing samples buffered in memory awaiting flush",
@@ -316,4 +501,42 @@ func (s *Sampler) Pending() []store.UsageSample {
 	out := s.pending
 	s.pending = nil
 	return out
+}
+
+var (
+	gaugeBackupOK = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: "substrate", Name: "backup_ok",
+		Help: "1 if the last database backup succeeded and verified, 0 otherwise",
+	})
+	gaugeBackupLast = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: "substrate", Name: "backup_last_success_timestamp_seconds",
+		Help: "Unix time of the last database backup that succeeded and verified",
+	})
+	gaugeBackupEnabled = promauto.NewGauge(prometheus.GaugeOpts{
+		Namespace: "substrate", Name: "backup_enabled",
+		Help: "1 if this process makes scheduled database backups, 0 if they are turned off",
+	})
+)
+
+// SetBackupEnabled records at startup whether scheduled backups are configured.
+// Without it alerts could not tell a backup that is missing from one that nobody
+// asked for.
+func SetBackupEnabled(on bool) {
+	if on {
+		gaugeBackupEnabled.Set(1)
+		return
+	}
+	gaugeBackupEnabled.Set(0)
+}
+
+// ObserveBackup records the outcome of a backup attempt, or of the startup
+// check that one is possible. Alert on the age of the last success as well as on
+// backup_ok: a loop that has stopped running reports no failures.
+func ObserveBackup(err error, at time.Time) {
+	if err != nil {
+		gaugeBackupOK.Set(0)
+		return
+	}
+	gaugeBackupOK.Set(1)
+	gaugeBackupLast.Set(float64(at.Unix()))
 }

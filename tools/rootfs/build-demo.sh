@@ -1,23 +1,30 @@
 #!/usr/bin/env bash
-# tools/rootfs/build-demo.sh — build the demo template rootfs.
+# Build the demo tree for the PROCESS tier, where sandboxes run host binaries
+# and only need some directories and files to look at.
 #
-#   process tier: produces a directory tree the shim seeds into sandbox workdirs
-#   hv tier:      wraps the same tree into an ext4 image (requires root + mkfs.ext4)
+# It holds no shell or libc, so it cannot serve the isolated tiers. For those
+# see docs/TEMPLATES.md and build-hv.sh.
 #
 # Usage: tools/rootfs/build-demo.sh [output-dir]
 set -euo pipefail
 
+if [[ $# -gt 1 || "${1:-}" == -* ]]; then
+  echo "usage: $0 [output-dir]" >&2
+  echo "for a bootable hv image use tools/rootfs/build-hv.sh" >&2
+  exit 2
+fi
 OUT="${1:-tools/rootfs/demo-rootfs}"
-ARCH="$(uname -m)"
+# It is deleted below, so only ever replace something this script made.
+MARKER=".substrate-demo-rootfs"
+if [[ -e "$OUT" && ! -e "$OUT/$MARKER" ]]; then
+  echo "$OUT exists and was not made by this script; remove it yourself" >&2
+  exit 1
+fi
 
-echo "==> building demo rootfs (${ARCH}) into ${OUT}"
 rm -rf "$OUT"
 mkdir -p "$OUT"/{etc,root,tmp,workspace,run,usr/bin,usr/local/bin}
-
-cat > "$OUT/etc/machine-id" </dev/null
-printf 'nameserver 169.254.0.1\noptions edns0 trust-ad\n' > "$OUT/etc/resolv.conf"
+touch "$OUT/$MARKER" "$OUT/etc/machine-id"
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$OUT/etc/passwd"
-
 cat > "$OUT/workspace/README.md" <<'MD'
 # Demo workspace
 
@@ -25,22 +32,5 @@ This is the substrate demo template. Try:
 
     subctl exec <sandbox> -- sh -c 'python3 --version; node --version'
 MD
-
-cat > "$OUT/root/.profile" <<'SH'
-export PS1='sandbox> '
-SH
-
-if command -v python3 >/dev/null; then
-  echo "    (host python3 present; process-tier sandboxes reuse host runtimes)"
-fi
-
-if [[ "${1:-}" == "--ext4" || "${SUBSTRATE_BUILD_EXT4:-0}" == "1" ]]; then
-  IMG="${OUT}.ext4"
-  SIZE_MB=512
-  echo "==> packing ext4 image ${IMG} (${SIZE_MB}MiB)"
-  truncate -s "${SIZE_MB}M" "$IMG"
-  mkfs.ext4 -d "$OUT" -F "$IMG"
-  echo "==> wrote $IMG"
-fi
-
-echo "==> done"
+echo "export PS1='sandbox> '" > "$OUT/root/.profile"
+echo "==> built $OUT"

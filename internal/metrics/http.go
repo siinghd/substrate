@@ -276,3 +276,7 @@ var (
 
 // IncIdempotencyReplay increments the client-retry counter.
 func IncIdempotencyReplay() { IdempotencyReplays.Inc() }
+
+// Unwrap lets http.ResponseController reach the connection, so the per-stream
+// and slow-body deadlines set by the API still work behind this wrapper.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

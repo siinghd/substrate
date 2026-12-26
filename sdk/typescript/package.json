@@ -1,11 +1,34 @@
 {
   "name": "@substrate-sh/sdk",
   "version": "1.0.0",
-  "description": "Substrate sandbox SDK — create, exec, and manage micro-VM sandboxes",
-  "main": "src/index.js",
-  "type": "module",
-  "scripts": {
-    "test": "node test/test.mjs"
+  "description": "Substrate sandbox SDK: create sandboxes, run commands in them and move files",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/substrate-sh/substrate.git",
+    "directory": "sdk/typescript"
   },
-  "license": "Apache-2.0"
+  "keywords": ["sandbox", "microvm", "agents", "code-execution"],
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": ["src", "README.md", "LICENSE"],
+  "engines": { "node": ">=18" },
+  "publishConfig": { "access": "public", "provenance": true },
+  "scripts": {
+    "test": "node test/test.mjs",
+    "test:live": "node test/live.mjs",
+    "test:package": "node test/package.mjs",
+    "typecheck": "tsc -p test/tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0"
+  }
 }

@@ -17,6 +17,12 @@ ExecStart=/usr/local/bin/noded --config /etc/substrate/noded.yaml
 # config cannot leak them. 0600, owned by root.
 EnvironmentFile=/etc/substrate/noded.env
 
+# The database holds tenants' environment variables in plain text, so nobody
+# else on the machine may enter the data directory. If you change
+# node.data_dir, give the new directory mode 0700 yourself.
+StateDirectory=substrate
+StateDirectoryMode=0700
+
 Restart=always
 RestartSec=2s
 # Sandboxes hold real work; give the agent time to stop them cleanly rather
@@ -26,12 +32,18 @@ KillSignal=SIGTERM
 
 # Hardening. Deliberately conservative: this process legitimately needs broad
 # privilege to build sandboxes, so the value here is in what it CANNOT do.
+#
+# Some settings are absent on purpose. RestrictSUIDSGID=true makes copying any
+# image that contains su or passwd fail. UMask=0077 would also apply to the
+# files prepared for guests, which their unprivileged users must be able to read.
+# PrivateDevices= and DevicePolicy= are absent too: sandbox disks are loop devices.
+# ProtectHome gives noded a mount namespace of its own, so their mounts do not
+# show up on the host.
 NoNewPrivileges=false
 ProtectHome=true
 ProtectKernelLogs=true
 ProtectControlGroups=false
 PrivateTmp=false
-RestrictSUIDSGID=true
 RemoveIPC=true
 
 # Sandboxes are file-descriptor heavy: one agent socket plus pipes per exec,

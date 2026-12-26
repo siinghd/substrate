@@ -66,6 +66,7 @@ node:
   data_dir: %s
 api:
   listen: 127.0.0.1:%d
+  metrics_listen: ""
 gateway:
   enabled: true
   listen: 127.0.0.1:%d
@@ -75,6 +76,8 @@ driver:
   allow_process: true
 limits:
   max_sandboxes_per_user: 5
+backup:
+  enabled: false
 `, dataDir, apiPort, gwPort)
 	cfgPath := filepath.Join(dataDir, "config.yaml")
 	os.WriteFile(cfgPath, []byte(cfg), 0o644)
@@ -97,19 +100,28 @@ limits:
 		cmd:     cmd,
 	}
 
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		resp, err := http.Get(e.baseURL + "/healthz")
+	if os.Getenv("SUBSTRATE_KEEP_NODED") != "1" {
+		t.Cleanup(func() {
+			cmd.Process.Kill()
+			cmd.Wait()
+		})
+	}
+	waitReady(t, e.baseURL)
+	return e
+}
+
+// waitReady waits until noded answers. noded may first build its shim, which
+// takes a while on a busy machine.
+func waitReady(t *testing.T, baseURL string) {
+	t.Helper()
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		resp, err := http.Get(baseURL + "/healthz")
 		if err == nil {
 			resp.Body.Close()
-			break
+			return
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	if os.Getenv("SUBSTRATE_KEEP_NODED") != "1" {
-		t.Cleanup(func() { cmd.Process.Kill() })
-	}
-	return e
+	t.Fatal("noded did not become ready")
 }
 
 func (e *e2eEnv) do(method, path string, body any, hdr map[string]string) (int, []byte) {

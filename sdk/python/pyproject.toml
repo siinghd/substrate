@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "substrate-sdk"
+description = "Python SDK for the Substrate sandbox platform"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = []
+dynamic = ["version"]
+keywords = ["sandbox", "microvm", "agents", "code-execution"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Source = "https://github.com/substrate-sh/substrate"
+
+[tool.hatch.version]
+path = "substrate/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["substrate"]
+
+[tool.hatch.build.targets.sdist]
+include = ["substrate", "test_sdk.py", "fake_substrate.py", "README.md", "LICENSE"]

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 )
@@ -15,25 +14,12 @@ import (
 //	postgres=# INSERT INTO probe VALUES (1787519693166);
 //	ERROR:  integer out of range
 //
-// Set SUBSTRATE_TEST_DB_URL to enable. See `make pg-test`.
-func pgStore(t *testing.T) Store {
-	t.Helper()
-	dsn := os.Getenv("SUBSTRATE_TEST_DB_URL")
-	if dsn == "" {
-		t.Skip("set SUBSTRATE_TEST_DB_URL to run the Postgres store tests (make pg-test)")
-	}
-	s, err := OpenPostgres(dsn)
-	if err != nil {
-		t.Fatalf("OpenPostgres: %v", err)
-	}
-	t.Cleanup(func() { s.Close() })
-	return s
-}
+// See openPG for how to enable them.
 
 // TestPostgresMillisecondTimestampsFit is the regression: every timestamp this
 // system writes is milliseconds since the epoch, which does not fit in int4.
 func TestPostgresMillisecondTimestampsFit(t *testing.T) {
-	s := pgStore(t)
+	s := openPG(t)
 	ctx := context.Background()
 	now := time.Now()
 
@@ -53,7 +39,7 @@ func TestPostgresMillisecondTimestampsFit(t *testing.T) {
 // TestPostgresFullLifecycle exercises the paths the cell actually drives, with
 // values large enough to expose any remaining int4 column.
 func TestPostgresFullLifecycle(t *testing.T) {
-	s := pgStore(t)
+	s := openPG(t)
 	ctx := context.Background()
 	now := time.Now()
 	suffix := now.Format("150405.000000")
@@ -133,7 +119,7 @@ func TestPostgresFullLifecycle(t *testing.T) {
 // must behave the same on Postgres as on SQLite — ON CONFLICT ... WHERE and
 // RowsAffected semantics differ enough between drivers to be worth pinning.
 func TestPostgresTenancyGuardsHold(t *testing.T) {
-	s := pgStore(t)
+	s := openPG(t)
 	ctx := context.Background()
 	now := time.Now()
 	suffix := now.Format("150405.000000")

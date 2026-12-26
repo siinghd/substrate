@@ -81,14 +81,59 @@ func gvDriver(t *testing.T) *Driver {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(sockDir) })
-	return NewDriver(Config{
+	d := NewDriver(Config{
 		ShimBin:     shim,
 		StateDir:    filepath.Join(base, "state"),
 		BundleDir:   filepath.Join(base, "bundles"),
 		TemplateDir: filepath.Join(base, "templates"),
-		SockDir:     sockDir,
-		Log:         func(msg string, kv ...any) { t.Logf("%s %v", msg, kv) },
+		DiskDir:     filepath.Join(base, "disks"),
+		// Small enough for any machine: the volume must have room for all of them.
+		OverlaySizeMiB: 512,
+		SockDir:        sockDir,
+		// testRootfs puts its tree in a sibling of base.
+		TemplateRoots: []string{filepath.Dir(base)},
+		DNS:           []string{"1.1.1.1"},
+		// Never the production slice: this host may be running real sandboxes.
+		CgroupParent: fmt.Sprintf("substrate-gvtest-%d.slice", os.Getpid()),
+		Log:          func(msg string, kv ...any) { t.Logf("%s %v", msg, kv) },
 	})
+	t.Cleanup(func() { removeAllOf(t, d) })
+	return d
+}
+
+// removeAllOf leaves nothing of the test driver on the host, whatever the test
+// did or however it failed.
+func removeAllOf(t *testing.T, d *Driver) {
+	ctx := context.Background()
+	d.mu.Lock()
+	var live []string
+	for id := range d.live {
+		live = append(live, id)
+	}
+	d.mu.Unlock()
+	for _, id := range live {
+		if err := d.Cleanup(ctx, id); err != nil {
+			t.Errorf("cleanup %s: %v", id, err)
+		}
+	}
+	if err := d.Sweep(ctx, nil); err != nil {
+		t.Errorf("final sweep: %v", err)
+	}
+	// Fails the test and still cleans up, whatever the driver got wrong.
+	for _, dir := range mountsBelow(t, d.cfg.DiskDir) {
+		t.Errorf("still mounted: %s", dir)
+		if err := unmountAll(dir); err != nil {
+			t.Errorf("unmount %s: %v", dir, err)
+		}
+	}
+	wantLoops(t, d, 0)
+	// Newer releases of runsc keep an empty network namespace mounted here.
+	if err := unmountAll(filepath.Join(d.cfg.StateDir, "null-netns")); err != nil {
+		t.Errorf("unmount: %v", err)
+	}
+	if err := os.Remove(d.cg.path()); err != nil && !os.IsNotExist(err) {
+		t.Errorf("test cgroup slice left behind: %v", err)
+	}
 }
 
 func repoRoot(t *testing.T) string {
@@ -429,7 +474,7 @@ func TestLiveGvisorCreateLatencyMeetsTarget(t *testing.T) {
 	q := func(p float64) time.Duration { return ds[int(float64(len(ds)-1)*p)] }
 	p50, p95, max := q(0.5), q(0.95), ds[len(ds)-1]
 	stagesAfter := stageBreakdown(t)
-	for _, st := range []string{"stage_rootfs", "vmm_spawn", "agent_connect", "guest_handshake"} {
+	for _, st := range []string{"stage_rootfs", "attach_disk", "vmm_spawn", "agent_connect", "guest_handshake"} {
 		mean, n := stageDelta(stagesBefore, stagesAfter, st)
 		t.Logf("  stage %-16s mean=%6.1fms over %d creates", st, mean*1000, n)
 	}
@@ -557,9 +602,10 @@ func TestLiveGvisorGuestWritesAreCapped(t *testing.T) {
 	defer func() { m.Kill(); d.Cleanup(context.Background(), spec.ID) }()
 	sh := guestShell(t, ctx, m)
 
-	// The guest must not be able to see the node's volume size.
-	if got := sh("df -m / | tail -1"); strings.Contains(got, "149") || !strings.Contains(got, "64") {
-		t.Errorf("df inside the sandbox does not report the overlay cap: %q", got)
+	// The guest must not be able to see the node's volume size. The filesystem's
+	// own tables take a little of the 64 MiB.
+	if got := guestDiskMiB(t, sh, "/"); got < 48 || got > 64 {
+		t.Errorf("df inside the sandbox reports %d MiB, not the size of its disk", got)
 	}
 
 	// Try to write far past the cap.
@@ -779,7 +825,7 @@ func TestLiveGvisorEmitsStageMetrics(t *testing.T) {
 	defer func() { m.Kill(); d.Cleanup(context.Background(), spec.ID) }()
 
 	after := stageObservations(t)
-	for _, stage := range []string{"stage_rootfs", "vmm_spawn", "agent_connect", "guest_handshake"} {
+	for _, stage := range []string{"stage_rootfs", "attach_disk", "vmm_spawn", "agent_connect", "guest_handshake"} {
 		if after[stage] <= before[stage] {
 			t.Errorf("stage %q recorded no timing: an operator cannot see where create time goes", stage)
 		}

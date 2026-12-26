@@ -36,7 +36,7 @@ func main() {
 		hello := proto.Hello{
 			Proto: 1, Agent: "substrate-shim", Version: "1.0.0",
 			BootID: "forged", Features: []string{"exec", "fs"},
-			Token:  "0000000000000000000000000000000000000000000000000000000000000000",
+			Token: "0000000000000000000000000000000000000000000000000000000000000000",
 		}
 		if st, err := mux.Open(proto.OpHello, proto.Encode(hello)); err == nil {
 			st.Close()

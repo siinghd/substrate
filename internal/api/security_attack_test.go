@@ -12,6 +12,7 @@ import (
 	"github.com/substrate-sh/substrate/internal/logging"
 	"github.com/substrate-sh/substrate/internal/reconcile"
 	"github.com/substrate-sh/substrate/internal/store"
+	"github.com/substrate-sh/substrate/internal/vmm"
 	procdrv "github.com/substrate-sh/substrate/internal/vmm/process"
 )
 
@@ -21,18 +22,25 @@ type attackEnv struct {
 	t      *testing.T
 	srv    *Server
 	st     store.Store
+	sup    *reconcile.Supervisor
 	cfg    *config.Config
 	apiKey string
 }
 
 func newAttackEnv(t *testing.T) *attackEnv {
 	t.Helper()
+	return newAttackEnvOn(t, func(d vmm.Driver) vmm.Driver { return d })
+}
+
+// newAttackEnvOn lets a test change the driver.
+func newAttackEnvOn(t *testing.T, wrap func(vmm.Driver) vmm.Driver) *attackEnv {
+	t.Helper()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "a.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
 	now := timeNow()
 	st.CreateOrg(ctx, &store.Org{ID: "org_1", Name: "o", CreatedAt: now})
 	st.CreateProject(ctx, &store.Project{ID: "prj_1", OrgID: "org_1", Name: "p", MaxSandboxes: 10, CreatedAt: now})
@@ -43,13 +51,26 @@ func newAttackEnv(t *testing.T) *attackEnv {
 	cfg := config.Defaults()
 	cfg.API.JWTSecret = "attack-test-secret"
 	cfg.Driver.AllowProcess = true
+	cfg.Node.ID = "node_test"
+	cfg.Node.DataDir = t.TempDir()
 	log := logging.New("error")
 	shim := buildShimForTest(t)
-	drv := procdrv.NewDriver(shim)
-	sup := reconcile.NewSupervisor(st, drv, log, t.TempDir())
-	go sup.Events(ctx)
+	drv := wrap(procdrv.NewDriver(shim))
+	sup := reconcile.NewSupervisor(st, drv, log, cfg.Node.DataDir)
+	eventsDone := make(chan struct{})
+	go func() {
+		defer close(eventsDone)
+		sup.Events(ctx)
+	}()
+	srv := NewServer(cfg, log, st, sup)
+	// Registered after the store's cleanup, so it runs before it.
+	t.Cleanup(func() {
+		stopServer(srv, sup)
+		cancel()
+		<-eventsDone
+	})
 
-	return &attackEnv{t: t, srv: NewServer(cfg, log, st, sup), st: st, cfg: cfg, apiKey: key}
+	return &attackEnv{t: t, srv: srv, st: st, sup: sup, cfg: cfg, apiKey: key}
 }
 
 func (e *attackEnv) do(method, path string, body string, token string, idem bool) (int, string) {
@@ -161,20 +182,22 @@ func TestAttackIdempotencyReplayPoisoning(t *testing.T) {
 	now := timeNow()
 	e.st.PutTemplate(ctx, &store.Template{ID: "tpl_0123456789012", ProjectID: "prj_1", Name: "t", MemMiB: 512, VCPUs: 1, CreatedAt: now})
 
-	// same key + DIFFERENT body must not replay the first response
 	code1, body1 := e.do("POST", "/v1/sandboxes", `{"template_name":"t","external_user_id":"a"}`, e.apiKey, true)
-	id1 := extractJSON(body1, "id")
+	if code1 != 201 && code1 != 202 {
+		t.Fatalf("create failed: %d %s", code1, body1)
+	}
+	// Same key, DIFFERENT body: neither replayed nor run. This test used to
+	// expect the second create to run; that made a key mean nothing, since a
+	// client bug then created two sandboxes under one key.
 	code2, body2 := e.do("POST", "/v1/sandboxes", `{"template_name":"t","external_user_id":"b"}`, e.apiKey, true)
-	id2 := extractJSON(body2, "id")
-
-	if code1 != code2 {
-		t.Fatalf("status mismatch %d vs %d", code1, code2)
+	if code2 != 422 || extractJSON(body2, "code") != "idempotency_key_reused" {
+		t.Fatalf("reused key answered %d %s; want 422 idempotency_key_reused", code2, body2)
 	}
-	if id1 == "" || id2 == "" {
-		t.Fatalf("missing ids: %q %q", id1, id2)
+	if strings.Contains(body2, extractJSON(body1, "id")) {
+		t.Fatal("the refusal carries the first response")
 	}
-	if id1 == id2 {
-		t.Fatal("different bodies replayed same response — replay poisoning possible")
+	if rows, _ := e.st.ListSandboxes(ctx, store.SandboxFilter{}); len(rows) != 1 {
+		t.Fatalf("%d sandboxes exist, want 1", len(rows))
 	}
 }
 
@@ -206,14 +229,6 @@ func TestIdempotencyReplayCounterIncrements(t *testing.T) {
 	}
 
 	before := substrateIdempotencyReplays()
-	// debug: inspect ledger after first request
-	rows, _ := e.st.ListEvents(ctx, store.EventFilter{Limit: 10})
-	t.Logf("events after first: %d", len(rows))
-	if rec1, err := e.st.GetIdempotency(ctx, "org_1:atk-/v1/sandboxesPOST", "/v1/sandboxes"); err != nil {
-		t.Logf("getidem err: %v", err)
-	} else {
-		t.Logf("cached: status=%d", rec1.Status)
-	}
 	c2, b2 := e.do("POST", "/v1/sandboxes", body, e.apiKey, true)
 	after := substrateIdempotencyReplays()
 
@@ -251,7 +266,7 @@ func TestAttackCrossPrincipalCachePoisoning(t *testing.T) {
 	sharedKey := "poison-test"
 	delPath := "/v1/sandboxes/" + sbID
 
-	// 1. sandbox token attempts destroy → denied AND cached under ITS identity
+	// 1. sandbox token attempts destroy → denied
 	req, _ := newRequest("DELETE", delPath, "")
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Idempotency-Key", sharedKey)
@@ -274,11 +289,31 @@ func TestAttackCrossPrincipalCachePoisoning(t *testing.T) {
 		t.Fatalf("org destroy failed: %d %s", rec2.Code, rec2.Body.String())
 	}
 
-	// 4. success responses still replay (cache works for the happy path)
-	cA, bA := e.doIdemRaw("POST", "/v1/sandboxes/"+sbID+"/pause", `{}`)
-	cB, bB := e.doIdemRaw("POST", "/v1/sandboxes/"+sbID+"/pause", `{}`)
-	if cA != cB || bA != bB {
-		t.Fatalf("success replay broken: %d/%s vs %d/%s", cA, bA, cB, bB)
+	// 3. the org's own repeat IS served from the cache. (This step used to
+	// compare two pauses of the sandbox being destroyed. Those are failures,
+	// which are never cached, so the answers differed whenever the destruction
+	// finished between them.)
+	req3, _ := newRequest("DELETE", delPath, "")
+	req3.Header.Set("Authorization", "Bearer "+e.apiKey)
+	req3.Header.Set("Idempotency-Key", sharedKey)
+	rec3 := recRecorder()
+	e.srv.Routes().ServeHTTP(rec3, req3)
+	if rec3.Code != 202 || rec3.Body.String() != rec2.Body.String() {
+		t.Fatalf("success replay broken: %d/%s vs %d/%s", rec2.Code, rec2.Body, rec3.Code, rec3.Body)
+	}
+	if rec3.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatal("the repeat ran again instead of being replayed")
+	}
+
+	// 4. and the sandbox token, retrying with the same key, still gets its own
+	// denial and not the org's success.
+	rec4 := recRecorder()
+	req4, _ := newRequest("DELETE", delPath, "")
+	req4.Header.Set("Authorization", "Bearer "+tok)
+	req4.Header.Set("Idempotency-Key", sharedKey)
+	e.srv.Routes().ServeHTTP(rec4, req4)
+	if rec4.Code != 403 {
+		t.Fatalf("cross-principal cache poisoning: sandbox token was served %d %s", rec4.Code, rec4.Body)
 	}
 }
 

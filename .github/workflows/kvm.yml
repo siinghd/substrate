@@ -1,0 +1,41 @@
+# The hv tier against real Firecracker, on a machine you own with /dev/kvm and
+# the labels below. Manual only: a pull request must never run on that machine.
+name: kvm
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kvm-live:
+    runs-on: [self-hosted, linux, kvm]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: rustup target add "$(uname -m)-unknown-linux-musl"
+      - run: make bin guestd-static
+      - name: Fetch Firecracker, the kernel and a root filesystem
+        run: |
+          arch=$(uname -m) fc=v1.18.0
+          mkdir -p "$RUNNER_TEMP/kvm" && cd "$RUNNER_TEMP/kvm"
+          # The test checks this one against a pinned SHA-256 before using it.
+          curl -fsSL -o firecracker.tgz \
+            "https://github.com/firecracker-microvm/firecracker/releases/download/$fc/firecracker-$fc-$arch.tgz"
+          "$GITHUB_WORKSPACE/tools/kernel/fetch.sh" vmlinux
+          case "$arch" in
+            x86_64)  sum=b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53 ;;
+            aarch64) sum=ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964 ;;
+          esac
+          curl -fsSL -o alpine.tgz \
+            "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/$arch/alpine-minirootfs-3.25.1-$arch.tar.gz"
+          echo "$sum  alpine.tgz" | sha256sum --check
+          sudo "$GITHUB_WORKSPACE/tools/rootfs/build-hv.sh" alpine alpine.tgz --dest "$PWD/images"
+          {
+            echo "SUBSTRATE_KVM_FC_TARBALL=$PWD/firecracker.tgz"
+            echo "SUBSTRATE_KVM_KERNEL=$PWD/vmlinux"
+            echo "SUBSTRATE_KVM_ROOTFS=$(ls "$PWD"/images/alpine-*.ext4)"
+          } >> "$GITHUB_ENV"
+      - run: make kvm-test

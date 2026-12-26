@@ -92,8 +92,13 @@ func TestDedupAcrossBlobs(t *testing.T) {
 	}
 }
 
+// TestLRUEviction needs an origin. It used to pass without one, which asserted
+// that the only copy of an indexed blob gets deleted; see TestOnlyCopyIsNeverEvicted.
 func TestLRUEviction(t *testing.T) {
-	s := newStore(t, int64(3*DefaultChunkSize))
+	s, err := New(t.TempDir(), 3*DefaultChunkSize, &localOrigin{root: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	for i := 0; i < 5; i++ {
 		if _, err := s.PutBlob(ctx, "blob"+string(rune('a'+i)), bytes.NewReader(randomBytes(DefaultChunkSize))); err != nil {

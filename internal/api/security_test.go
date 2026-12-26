@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -139,16 +140,20 @@ func TestInternalStageEventsHiddenFromCustomers(t *testing.T) {
 	}
 }
 
-// TestAtoiCappedEdges: malformed/oversized input falls back to default.
-func TestAtoiCappedEdges(t *testing.T) {
-	if got := atoiCapped("500", 100, 500); got != 500 {
-		t.Fatalf("valid under cap: %d", got)
+// TestPageLimitEdges: over the cap means the cap (it used to mean the default,
+// so asking for more rows returned fewer), and nonsense is refused.
+func TestPageLimitEdges(t *testing.T) {
+	for in, want := range map[string]int{
+		"": 100, "0": 100, "1": 1, "500": 500, "501": 500, "99999999": 500, "99999999999999999999999": 500,
+	} {
+		if got, e := pageLimit(url.Values{"limit": {in}}, 100, 500); e != nil || got != want {
+			t.Errorf("limit %q = %d, %v; want %d", in, got, e, want)
+		}
 	}
-	if got := atoiCapped("99999999", 100, 500); got != 100 {
-		t.Fatalf("over-cap should fall back to default: %d", got)
-	}
-	if got := atoiCapped("-5", 100, 500); got != 100 {
-		t.Fatalf("negative should fall to default: %d", got)
+	for _, in := range []string{"-5", "x", "1e3", "-99999999999999999999999"} {
+		if got, e := pageLimit(url.Values{"limit": {in}}, 100, 500); e == nil || e.Status != 400 {
+			t.Errorf("limit %q accepted as %d", in, got)
+		}
 	}
 }
 

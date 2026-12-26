@@ -3,25 +3,41 @@ mode: standalone
 
 node:
   data_dir: /var/lib/substrate
-  # Advertised capacity. NOT probed: leaving this 0 tells the scheduler this
-  # node has no room.
+  # Memory this node offers to sandboxes. Leave some for the host itself, or set
+  # 0 to use what the machine has, less a reserve.
   mem_total_mib: 16384
 
 api:
   listen: 127.0.0.1:8080   # put a TLS terminator in front; do not expose directly
+  # /metrics has no authentication. Keep it off the public address.
+  metrics_listen: 127.0.0.1:9090
+  # The proxy in front, so that rate limits apply to the real client.
+  trusted_proxies: [127.0.0.1/32]
 
 gateway:
   enabled: true
   listen: 127.0.0.1:8081
-  base_domain: run.example.dev
+  base_domain: run.example.com
+  # What tenants see, when a TLS proxy is in front.
+  public_url: https://run.example.com
   allow_process_tier_previews: false
 
 driver:
-  # gvisor for hosts without /dev/kvm; firecracker where you have it.
+  # firecracker also needs experimental_firecracker: true, because it has not
+  # been validated on real hardware. See docs/INSTALL.md.
   name: gvisor
+  agent_bin: /usr/local/lib/substrate/substrate-shim
+  # The only place template images may come from.
+  template_roots: [/var/lib/substrate/artifacts/templates]
   runsc_bin: /usr/local/bin/runsc
   gvisor_sock_dir: /run/substrate-gvisor/sock
+  # The disk of each sandbox. A node takes no more sandboxes than its volume can
+  # hold with every disk full; a ratio above 1 promises more than there is.
   gvisor_overlay_size_mib: 2048
+  gvisor_disk_overcommit_ratio: 1
+  # Sandboxes keep their memory across an upgrade of runsc by staying on the old
+  # version, which also keeps its security bugs. false gives up the memory.
+  gvisor_keep_old_runsc: true
   # Refuse to fall back to the no-boundary tier.
   allow_process: false
 
@@ -33,14 +49,27 @@ network:
   mtu: 1500
   # Leave empty to use the default route's interface.
   uplink_interface: ""
+  # Public resolvers: private ranges are unreachable from a sandbox.
+  dns_servers: [1.1.1.1, 8.8.8.8]
+  bandwidth_mbit: 100
+  egress_policy: open
+  # To permit only named destinations instead:
+  # egress_policy: allowlist
+  # egress_allow:
+  #   - {cidr: 203.0.113.0/24, proto: tcp, port: 443}
 
 limits:
   max_mem_mib: 16384
   max_vcpus: 16
   max_ttl_absolute_secs: 2592000
+  # A sandbox that nobody used for this long is paused: its memory goes to disk
+  # until the next request. Work it does in the background does not count as use.
   default_idle_pause_secs: 3600
   max_sandboxes_per_project: 1000
   max_sandboxes_per_user: 20
+  memory_overcommit_ratio: 1.0
+  retention_days: 30            # lifecycle events
+  usage_retention_days: 400     # what invoices are computed from
 
 backup:
   enabled: true
@@ -52,4 +81,3 @@ backup:
 
 log:
   level: info
-  json: true

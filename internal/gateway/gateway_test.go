@@ -11,10 +11,14 @@ import (
 
 type mapResolver struct{ routes map[string]*Route }
 
-func (m mapResolver) Resolve(_ context.Context, sb string, port int) (*Route, bool) {
-	r, ok := m.routes[fmt.Sprintf("%s:%d", sb, port)]
-	return r, ok
+func (m mapResolver) Resolve(_ context.Context, sb string, port int) (*Route, error) {
+	if r, ok := m.routes[fmt.Sprintf("%s:%d", sb, port)]; ok {
+		return r, nil
+	}
+	return nil, ErrNoRoute
 }
+
+func (mapResolver) StillAssigned(string, string) bool { return true }
 
 func TestParseHost(t *testing.T) {
 	cases := []struct {
@@ -28,6 +32,8 @@ func TestParseHost(t *testing.T) {
 		{"sb_abc1234567890.run.localhost", "run.localhost", 0, "", false},
 		{"evil.com", "run.localhost", 0, "", false},
 		{"3000-tpl_x.run.localhost", "run.localhost", 0, "", false},
+		// Would be a second origin for the same preview.
+		{"03000-sb_abc1234567890.run.localhost", "run.localhost", 0, "", false},
 	}
 	for _, c := range cases {
 		port, sb, ok := parseHost(c.host, c.domain)
@@ -39,7 +45,7 @@ func TestParseHost(t *testing.T) {
 
 func TestPrivatePortRequiresToken(t *testing.T) {
 	res := mapResolver{routes: map[string]*Route{
-		"sb_priv123456789:3000": {SandboxID: "sb_priv123456789", Port: 3000, Target: "127.0.0.1:1", Public: false, Token: "pxt_secret"},
+		"sb_priv123456789:3000": {State: "running", SandboxID: "sb_priv123456789", Port: 3000, Target: "127.0.0.1:1", Public: false, Token: "pxt_secret"},
 	}}
 	g := New(res, "run.localhost", "", "")
 
@@ -74,7 +80,7 @@ func TestPublicPortOpenAndProxying(t *testing.T) {
 
 	target := strings.TrimPrefix(backend.URL, "http://")
 	res := mapResolver{routes: map[string]*Route{
-		"sb_pub1234567890:8080": {SandboxID: "sb_pub1234567890", Port: 8080, Target: target, Public: true},
+		"sb_pub1234567890:8080": {State: "running", SandboxID: "sb_pub1234567890", Port: 8080, Target: target, Public: true},
 	}}
 	g := New(res, "run.localhost", "", "")
 
@@ -106,7 +112,7 @@ func TestUnknownHostAndPort(t *testing.T) {
 // an empty presented token (ConstantTimeCompare("","") == 1 bypass).
 func TestPrivatePortEmptyStoredTokenDenied(t *testing.T) {
 	res := mapResolver{routes: map[string]*Route{
-		"sb_empty00000001:3000": {SandboxID: "sb_empty00000001", Port: 3000, Target: "127.0.0.1:1", Public: false, Token: ""},
+		"sb_empty00000001:3000": {State: "running", SandboxID: "sb_empty00000001", Port: 3000, Target: "127.0.0.1:1", Public: false, Token: ""},
 	}}
 	g := New(res, "run.localhost", "", "")
 	req := httptest.NewRequest("GET", "http://3000-sb_empty00000001.run.localhost/", nil)
@@ -121,7 +127,7 @@ func TestPrivatePortEmptyStoredTokenDenied(t *testing.T) {
 // to internet-facing clients.
 func TestProxyErrorDoesNotLeakTarget(t *testing.T) {
 	res := mapResolver{routes: map[string]*Route{
-		"sb_pub0000000001:3000": {SandboxID: "sb_pub0000000001", Port: 3000, Target: "127.0.0.1:1", Public: true},
+		"sb_pub0000000001:3000": {State: "running", SandboxID: "sb_pub0000000001", Port: 3000, Target: "127.0.0.1:1", Public: true},
 	}}
 	g := New(res, "run.localhost", "", "")
 	req := httptest.NewRequest("GET", "http://3000-sb_pub0000000001.run.localhost/", nil)

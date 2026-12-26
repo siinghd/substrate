@@ -1,46 +1,185 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # New advisories appear without any change here.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  workflow_call:
+
+# Actions are pinned by commit: a tag can be moved.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: make lint
+      - run: go mod tidy -diff
+      - run: shellcheck deploy/*.sh tools/*/*.sh cmd/templates-build/init.sh
+      - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Prometheus rules
+        run: |
+          docker run --rm -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool \
+            prom/prometheus@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b \
+            check rules /rules/substrate.rules.yml
+
   go:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: "1.24" }
-      - run: CGO_ENABLED=0 go build ./...
-      - run: go vet ./...
-      - run: go test ./internal/... -count=1 -timeout 300s
-      - run: go test ./internal/api -tags e2e -count=1 -timeout 300s
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: make build
+      - run: make test-race
+      - run: make e2e
+      - run: make spec-test
+      - run: tools/ci/check-version.sh
+
+  # The store and the control plane on a real Postgres. live-test.sh turns a skip
+  # into a failure, which is why pg_dump of the server's version is installed.
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - name: Install pg_dump 17
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+      - run: tools/ci/with-postgres.sh tools/ci/live-test.sh -p 1 ./internal/store ./internal/cell ./cmd/cell -timeout 15m
+      - run: tools/ci/with-postgres.sh tools/ci/live-test.sh ./internal/cell/inttest -tags cell -timeout 10m
+
+  vulnerabilities:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: make vuln
+      - name: npm audit
+        if: success() || failure()
+        run: |
+          (cd mcp && npm audit --package-lock-only --audit-level=high)
+          (cd sdk/typescript && npm audit --package-lock-only --audit-level=high)
+      - name: cargo audit
+        if: success() || failure()
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file guestd/Cargo.lock
+
+  # Real sandboxes on a real kernel. live-test.sh turns a skip into a failure.
+  gvisor-live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: sudo apt-get update && sudo apt-get install -y nftables iproute2 zstd
+      - run: sudo tools/gvisor/fetch.sh /usr/local/bin/runsc
+      - run: make gvisor-test
+
+  netns-live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: sudo apt-get update && sudo apt-get install -y nftables iproute2
+      - run: make live-netns
+
+  # docs/INSTALL.md for real: install, start the service, build an image from
+  # Alpine, run a command in a sandbox.
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: make bin
+      - run: sudo apt-get update && sudo apt-get install -y nftables iproute2 zstd
+      - run: sudo tools/gvisor/fetch.sh /usr/local/bin/runsc
+      - run: sudo deploy/install.sh
+      - run: sudo deploy/install.sh   # a second run must change nothing and succeed
+      - run: sudo systemctl start substrate-noded
+      # A clean PATH: the node must not depend on a Go toolchain.
+      - run: cd / && sudo env PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$GITHUB_WORKSPACE/tools/ci/node-smoke.sh"
+      - if: failure()
+        run: sudo journalctl -u substrate-noded --no-pager | tail -n 200
+
   guestd:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --manifest-path guestd/Cargo.toml
-      - run: cargo build --release --manifest-path guestd/Cargo.toml
-  sdk-python:
-    runs-on: ubuntu-latest
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - run: make guestd-test
+      - run: make guest-conformance
+      - run: cargo clippy --locked --all-targets --manifest-path guestd/Cargo.toml
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: make bin guestd-static
+      - name: A static hv image can be built from it
+        run: |
+          curl -fsSL -o /tmp/alpine.tgz https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz
+          echo 'b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53  /tmp/alpine.tgz' | sha256sum --check
+          sudo tools/rootfs/build-hv.sh alpine /tmp/alpine.tgz --dest /tmp/images
+          e2fsck -fn /tmp/images/alpine-*.ext4
+
+  sdks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - run: python3 sdk/python/test_sdk.py
-  sdk-typescript:
-    runs-on: ubuntu-latest
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - run: make sdk-python
+      - run: make sdk-typescript
+      - run: make sdk-go
+      - run: make mcp-test
+      # The suites above use fakes; this one uses a real node.
+      - run: make conformance
+
+  containers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: "22" }
-      - run: cd sdk/typescript && npm test
-  sdk-go:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version: "1.24" }
-      - run: cd sdk/go && go test ./...
-  mcp:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: "22" }
-      - run: cd mcp && npm install --no-audit --no-fund && npm test
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -f deploy/docker/Dockerfile.cell --build-arg VERSION=v0.0.0-ci -t cell .
+      - run: docker build -f deploy/docker/Dockerfile.mcp -t mcp .
+      - run: docker build -f deploy/docker/Dockerfile.node-dev -t node-dev .
+      - run: docker run --rm cell --version | grep -F v0.0.0-ci
+      - name: The MCP image starts its server
+        run: |
+          docker run --detach --name mcp-check mcp
+          for _ in $(seq 20); do docker logs mcp-check 2>&1 | grep -q 'listening on' && exit 0; sleep 1; done
+          docker logs mcp-check
+          exit 1
+      - name: No image runs as root
+        run: |
+          for image in cell mcp node-dev; do
+            user=$(docker inspect -f '{{.Config.User}}' "$image")
+            case "$user" in ''|root|0|0:*) echo "$image runs as root" >&2; exit 1;; esac
+          done
+      - run: docker compose -f deploy/docker/compose.dev.yaml config --quiet

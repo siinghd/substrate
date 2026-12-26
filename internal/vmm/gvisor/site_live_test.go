@@ -34,7 +34,6 @@ func TestLiveGvisorServesASiteFromInsideTheSandbox(t *testing.T) {
 	requireGvisor(t)
 	requireRoot(t)
 	rootfs := testRootfs(t)
-	writeResolvConf(t, rootfs)
 	// Stage the tenant's server BEFORE Create: the template tree is copied
 	// once at create time, so anything added afterwards is not in the sandbox.
 	stageMinisite(t, rootfs)
@@ -139,7 +138,6 @@ func TestLiveGvisorLoopbackOnlyServersAreNotPublished(t *testing.T) {
 	requireGvisor(t)
 	requireRoot(t)
 	rootfs := testRootfs(t)
-	writeResolvConf(t, rootfs)
 	stageMinisite(t, rootfs)
 	d := gvDriver(t)
 	ctx := context.Background()

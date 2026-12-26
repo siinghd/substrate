@@ -1,0 +1,3 @@
+# Labels of our own runners, for actionlint.
+self-hosted-runner:
+  labels: [kvm]
