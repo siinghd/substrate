@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"maps"
@@ -333,5 +334,69 @@ func TestScripts(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A panel on a metric that does not exist stays empty, which looks like good news.
+func TestGrafanaDashboard(t *testing.T) {
+	type target struct{ Expr string }
+	var dash struct {
+		Title  string
+		Panels []struct {
+			ID                       int
+			Type, Title, Description string
+			GridPos                  struct{ X, Y, W, H int }
+			Targets                  []target
+		}
+		Templating struct{ List []struct{ Name string } }
+	}
+	raw := read(t, "grafana/substrate.json")
+	if err := json.Unmarshal([]byte(raw), &dash); err != nil {
+		t.Fatal(err)
+	}
+	known := exported(t)
+	variables := map[string]bool{"__rate_interval": true}
+	for _, v := range dash.Templating.List {
+		variables[v.Name] = true
+	}
+	metric := regexp.MustCompile(`substrate_[a-z_]+`)
+	variable := regexp.MustCompile(`\$(?:\{([a-z_]+)\}|([a-z_]+))`)
+	ids, used := map[int]bool{}, map[string]bool{}
+	taken := map[[2]int]string{}
+	for _, p := range dash.Panels {
+		if ids[p.ID] || p.Title == "" {
+			t.Errorf("panel %d (%q) has no id or title of its own", p.ID, p.Title)
+		}
+		ids[p.ID] = true
+		for x := p.GridPos.X; x < p.GridPos.X+p.GridPos.W; x++ {
+			for y := p.GridPos.Y; y < p.GridPos.Y+p.GridPos.H; y++ {
+				if other := taken[[2]int{x, y}]; other != "" {
+					t.Fatalf("%q lies on top of %q", p.Title, other)
+				}
+				taken[[2]int{x, y}] = p.Title
+			}
+		}
+		if p.Type == "row" {
+			continue
+		}
+		if len(p.Targets) == 0 || p.Description == "" {
+			t.Errorf("%q shows nothing or does not say what", p.Title)
+		}
+		for _, q := range p.Targets {
+			for _, m := range metric.FindAllString(q.Expr, -1) {
+				base := strings.TrimSuffix(m, "_bucket")
+				if used[base] = true; !known[base] {
+					t.Errorf("%q shows %s, which nothing exports", p.Title, m)
+				}
+			}
+			for _, v := range variable.FindAllStringSubmatch(q.Expr, -1) {
+				if name := v[1] + v[2]; !variables[name] {
+					t.Errorf("%q uses the variable %s, which the dashboard does not define", p.Title, name)
+				}
+			}
+		}
+	}
+	if len(used) < 20 {
+		t.Errorf("only %d metrics are shown", len(used))
 	}
 }

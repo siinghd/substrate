@@ -40,6 +40,8 @@ service; the hosted part does not exist yet.
 - **API**: idempotent mutations, resumable output streams, tokens limited to one
   sandbox, an audit log. [`docs/openapi.yaml`](docs/openapi.yaml) is checked against
   the code.
+- **Console and dashboard**: a web page for the operator, served by the node and the
+  cell on loopback, and a Grafana dashboard.
 - **Clients**: Python, TypeScript and Go SDKs, `subctl`, and an MCP server with 12
   tools. All five run against a real node in `make conformance`.
 
@@ -55,6 +57,7 @@ service; the hosted part does not exist yet.
 | [`docs/TEMPLATES.md`](docs/TEMPLATES.md) | Turning a container image into something sandboxes can run. |
 | [`docs/CELL.md`](docs/CELL.md) | Several nodes behind one control plane. |
 | [`docs/OPERATING.md`](docs/OPERATING.md) | Running it as a service: tenants, abuse, quotas, previews, backups, restore, upgrades, billing, and what is still your decision. |
+| [`docs/CONSOLE.md`](docs/CONSOLE.md) | The operator's web page: how to open it, what it does and does not do. |
 | [`docs/ACCEPTABLE-USE.md`](docs/ACCEPTABLE-USE.md) | AUP draft — a starting point for legal review, not legal advice. |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every config key, its default, what it does, and the environment overrides. |
 | [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Every metric, what it answers, and what to do about each alert. |

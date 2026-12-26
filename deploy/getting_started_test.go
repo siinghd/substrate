@@ -89,11 +89,11 @@ func TestGettingStarted(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(root) })
-	api, gateway, metrics := freeAddr(t), freeAddr(t), freeAddr(t)
+	api, gateway, metrics, console := freeAddr(t), freeAddr(t), freeAddr(t), freeAddr(t)
 
 	config := read(t, "systemd/substrate-noded.yaml.example")
 	config = replaceAll(t, config, [][2]string{
-		{"127.0.0.1:8080", api}, {"127.0.0.1:8081", gateway}, {"127.0.0.1:9090", metrics},
+		{"127.0.0.1:8080", api}, {"127.0.0.1:8081", gateway}, {"127.0.0.1:9090", metrics}, {"127.0.0.1:8082", console},
 		{"/var/", root + "/var/"}, {"/usr/local/lib/", root + "/usr/local/lib/"},
 		{"name: gvisor", "name: process"}, {"allow_process: false", "allow_process: true"},
 		{"allow_process_tier_previews: false", "allow_process_tier_previews: true"},

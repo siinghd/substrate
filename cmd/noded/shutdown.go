@@ -77,7 +77,7 @@ func (n *node) shutdown() {
 }
 
 // stopServing finishes the requests in flight, up to a limit, and closes the
-// API and the gateway.
+// API, the console and the gateway.
 func (n *node) stopServing() {
 	n.endStreams()
 	grace := time.Duration(n.cfg.API.ShutdownGraceSecs) * time.Second
@@ -86,7 +86,7 @@ func (n *node) stopServing() {
 		grace = requestGraceMax
 	}
 	var wg sync.WaitGroup
-	for name, budget := range map[string]time.Duration{apiServer: grace, gatewayServer: min(grace, gatewayGrace)} {
+	for name, budget := range map[string]time.Duration{apiServer: grace, consoleServer: grace, gatewayServer: min(grace, gatewayGrace)} {
 		s := n.server(name)
 		if s == nil {
 			continue

@@ -83,6 +83,10 @@ type Store interface {
 	ListSandboxes(ctx context.Context, f SandboxFilter) ([]*Sandbox, error)
 	CountSandboxesByUser(ctx context.Context, projectID, externalUserID string) (int, error)
 	CountSandboxesByProject(ctx context.Context, projectID string) (int, error)
+	// CountSandboxesByState counts all sandboxes. States without any are absent.
+	CountSandboxesByState(ctx context.Context) (map[SandboxState]int, error)
+	// LargestOrgs returns the orgs whose running sandboxes have the most memory.
+	LargestOrgs(ctx context.Context, limit int) ([]OrgMemory, error)
 	// SandboxesForReconcile returns the narrow projection the dispatch loop
 	// needs. See ReconcileRow.
 	SandboxesForReconcile(ctx context.Context) ([]ReconcileRow, error)
@@ -216,6 +220,14 @@ type SandboxFilter struct {
 	ExcludeDestroyed bool
 	Limit            int
 	Cursor           *Cursor
+}
+
+// OrgMemory is what the running sandboxes of one org have been given.
+type OrgMemory struct {
+	OrgID     string `json:"org_id"`
+	Name      string `json:"name"`
+	Sandboxes int    `json:"sandboxes"`
+	MemMiB    int64  `json:"mem_mib"`
 }
 
 type EventFilter struct {

@@ -10,7 +10,9 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 dir=${SUBSTRATE_DEV_DIR:-$repo/.substrate}
 api=${SUBSTRATE_DEV_API:-127.0.0.1:8080}
 gateway=${SUBSTRATE_DEV_GATEWAY:-127.0.0.1:8081}
+console=${SUBSTRATE_DEV_CONSOLE:-127.0.0.1:8082}
 key=${SUBSTRATE_API_KEY:-sk_dev}
+admin=${SUBSTRATE_ADMIN_KEY:-ak_dev}
 
 for bin in noded subctl substrate-shim; do
   [[ -x "$repo/bin/$bin" ]] || { echo "bin/$bin is missing; run 'make bin'" >&2; exit 1; }
@@ -33,6 +35,7 @@ node:
 api:
   listen: $api
   metrics_listen: ""
+  console_listen: $console
 gateway:
   listen: $gateway
 driver:
@@ -44,7 +47,7 @@ backup:
 YAML
 fi
 
-SUBSTRATE_INSECURE_DEV=1 SUBSTRATE_API_KEY=$key \
+SUBSTRATE_INSECURE_DEV=1 SUBSTRATE_API_KEY=$key SUBSTRATE_ADMIN_KEY=$admin \
   "$repo/bin/noded" --config "$dir/noded.yaml" &
 node=$!
 trap 'kill "$node" 2>/dev/null || true; wait "$node" || true' EXIT
@@ -67,4 +70,9 @@ cat <<MSG
     ./bin/subctl exec SANDBOX_ID -- sh -c 'echo hello from \$(pwd)'
 
 MSG
+# A config from before the console has no listener for it.
+if grep -q '^  console_listen:' "$dir/noded.yaml"; then
+  echo "    Console: http://$console with the key $admin"
+  echo
+fi
 wait "$node"

@@ -1053,6 +1053,16 @@ paths:
   /v1/admin/orgs/{id}/quota:
     parameters:
       - $ref: "#/components/parameters/OrgID"
+    get:
+      operationId: adminGetQuota
+      tags: [admin]
+      summary: An organisation's outbound traffic this month and its quota
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Egress" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
     put:
       operationId: adminSetQuota
       tags: [admin]
@@ -1430,6 +1440,46 @@ paths:
                 required: [entries]
                 properties:
                   entries: { type: array, items: { $ref: "#/components/schemas/AuditEntry" } }
+                  next_cursor: { $ref: "#/components/schemas/NextCursor" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/admin/overview:
+    get:
+      operationId: adminOverview
+      tags: [admin]
+      summary: What this server is and how full it is
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Overview" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /v1/admin/sandboxes:
+    get:
+      operationId: adminListSandboxes
+      tags: [admin]
+      summary: List the sandboxes of all organisations
+      description: Newest first. The environment of a sandbox is left out, because it holds the tenant's secrets.
+      parameters:
+        - { name: org_id, in: query, schema: { type: string } }
+        - { name: project_id, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { $ref: "#/components/schemas/SandboxState" } }
+        - { name: include_destroyed, in: query, schema: { type: boolean, default: false } }
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sandboxes]
+                properties:
+                  sandboxes: { type: array, items: { $ref: "#/components/schemas/AdminSandbox" } }
                   next_cursor: { $ref: "#/components/schemas/NextCursor" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -2128,6 +2178,61 @@ components:
         rootfs_path: { type: string }
         kernel_path: { type: string }
         created_at: { type: string, format: date-time }
+    AdminSandbox:
+      type: object
+      required: [id, org_id, project_id, state, isolation, mem_mib, vcpus, created_at]
+      properties:
+        id: { type: string }
+        org_id: { type: string }
+        project_id: { type: string }
+        node_id: { type: string, description: The machine it is on. Absent on a node }
+        template_id: { type: string }
+        external_user_id: { type: string }
+        state: { $ref: "#/components/schemas/SandboxState" }
+        isolation: { $ref: "#/components/schemas/Isolation" }
+        mem_mib: { type: integer }
+        vcpus: { type: integer }
+        ttl_idle_secs: { type: integer }
+        ttl_absolute_secs: { type: integer }
+        created_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time }
+        paused_at: { type: string, format: date-time }
+        error: { type: string }
+    Overview:
+      type: object
+      required: [mode, version, sandboxes, largest_orgs]
+      properties:
+        mode: { type: string, enum: [standalone, node, cell] }
+        version: { type: string }
+        sandboxes:
+          type: object
+          description: Number of sandboxes by state. States without any are absent
+          additionalProperties: { type: integer }
+        largest_orgs:
+          type: array
+          description: The ten organisations whose running sandboxes have the most memory
+          items:
+            type: object
+            required: [org_id, name, sandboxes, mem_mib]
+            properties:
+              org_id: { type: string }
+              name: { type: string }
+              sandboxes: { type: integer }
+              mem_mib: { type: integer }
+        node:
+          type: object
+          description: Absent on a cell, which runs no sandboxes itself
+          required: [id, name, region, driver, isolation, live_sandboxes, mem_total_mib, mem_schedulable_mib, mem_reserved_mib]
+          properties:
+            id: { type: string }
+            name: { type: string }
+            region: { type: string }
+            driver: { type: string }
+            isolation: { $ref: "#/components/schemas/Isolation" }
+            live_sandboxes: { type: integer }
+            mem_total_mib: { type: integer, description: Memory given to sandboxes before overcommit }
+            mem_schedulable_mib: { type: integer, description: Memory that may be promised to sandboxes. 0 means no limit }
+            mem_reserved_mib: { type: integer, description: Memory promised to sandboxes that run or start }
     AuditEntry:
       type: object
       required: [id, ts, actor, action, target_type, target_id]

@@ -54,6 +54,10 @@ type APIConfig struct {
 	// MetricsListen serves /metrics away from the public listener. Empty turns
 	// it off.
 	MetricsListen string `yaml:"metrics_listen"`
+	// ConsoleListen serves the operator console. Empty turns it off. It is a
+	// listener of its own so that the page, and the admin key typed into it,
+	// stay away from the address that tenants use.
+	ConsoleListen string `yaml:"console_listen"`
 	// ShutdownGraceSecs is how long in-flight requests may take to finish
 	// after SIGTERM. noded uses at most a minute, to leave time for stopping
 	// the sandboxes.

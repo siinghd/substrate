@@ -381,4 +381,10 @@ CREATE TABLE IF NOT EXISTS default_plans (
   created_at BIGINT NOT NULL);
 `,
 	},
+	{
+		id: 16, name: "listing the sandboxes of all organisations",
+		// The operator's list pages on (created_at, id) without naming a tenant.
+		indexes: `CREATE INDEX IF NOT EXISTS idx_sb_page ON sandboxes(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_sb_page_exists ON sandboxes(created_at, id) WHERE state <> 'destroyed';`,
+	},
 }

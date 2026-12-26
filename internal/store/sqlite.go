@@ -414,6 +414,43 @@ func (s *sqlStore) CountSandboxesByUser(ctx context.Context, projectID, external
 	return n, err
 }
 
+func (s *sqlStore) CountSandboxesByState(ctx context.Context) (map[SandboxState]int, error) {
+	rows, err := s.query(ctx, `SELECT state, COUNT(*) FROM sandboxes GROUP BY state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[SandboxState]int{}
+	for rows.Next() {
+		var state SandboxState
+		var n int
+		if err := rows.Scan(&state, &n); err != nil {
+			return nil, err
+		}
+		out[state] = n
+	}
+	return out, rows.Err()
+}
+
+func (s *sqlStore) LargestOrgs(ctx context.Context, limit int) ([]OrgMemory, error) {
+	rows, err := s.query(ctx, `SELECT s.org_id, COALESCE(MAX(o.name), ''), COUNT(*), CAST(SUM(s.mem_mib) AS BIGINT) AS mem
+	  FROM sandboxes s LEFT JOIN orgs o ON o.id = s.org_id
+	  WHERE s.state IN ('creating', 'running') GROUP BY s.org_id ORDER BY mem DESC, s.org_id LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OrgMemory
+	for rows.Next() {
+		var o OrgMemory
+		if err := rows.Scan(&o.OrgID, &o.Name, &o.Sandboxes, &o.MemMiB); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
 func (s *sqlStore) CountSandboxesByProject(ctx context.Context, projectID string) (int, error) {
 	var n int
 	err := s.queryRow(ctx, `SELECT COUNT(*) FROM sandboxes WHERE project_id = ? AND state IN `+liveStateList, projectID).Scan(&n)

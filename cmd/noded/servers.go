@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/substrate-sh/substrate/internal/connlimit"
+	"github.com/substrate-sh/substrate/internal/console"
 	"github.com/substrate-sh/substrate/internal/logging"
 	"github.com/substrate-sh/substrate/internal/metrics"
 )
@@ -45,6 +46,7 @@ const (
 	apiServer     = "api"
 	gatewayServer = "gateway"
 	metricsServer = "metrics"
+	consoleServer = "console"
 )
 
 // listen takes every port. The handlers follow once the node is up.
@@ -77,7 +79,12 @@ func (n *node) listen() error {
 		}
 	}
 	if n.cfg.API.MetricsListen != "" {
-		return add(metricsServer, n.cfg.API.MetricsListen, 0)
+		if err := add(metricsServer, n.cfg.API.MetricsListen, 0); err != nil {
+			return err
+		}
+	}
+	if n.cfg.API.ConsoleListen != "" {
+		return add(consoleServer, n.cfg.API.ConsoleListen, 0)
 	}
 	return nil
 }
@@ -129,6 +136,9 @@ func (n *node) serve() {
 		mux := http.NewServeMux()
 		mux.Handle("GET /metrics", n.api.MetricsHandler())
 		s.http.Handler = mux
+	}
+	if s := n.server(consoleServer); s != nil {
+		s.http.Handler = console.Handler(n.apiHandler())
 	}
 	if s := n.server(gatewayServer); s != nil {
 		s.http.Handler, s.serve = n.gatewayHandler(), n.gw.Serve

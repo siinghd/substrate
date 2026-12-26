@@ -5,6 +5,9 @@ api:
   # /metrics has no authentication. Keep it off the public address. Not the usual
   # 9090, so that a node can run on the same machine.
   metrics_listen: 127.0.0.1:9091
+  # The operator console, see docs/CONSOLE.md. It asks for SUBSTRATE_ADMIN_KEY and
+  # has no TLS: reach it through an SSH tunnel or a private network.
+  console_listen: 127.0.0.1:8092
   shutdown_grace_secs: 25
   # The proxy in front, so that rate limits apply to the real client.
   trusted_proxies: [127.0.0.1/32]

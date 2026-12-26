@@ -38,6 +38,21 @@ func egressView(st *store.EgressState, withTotals bool) map[string]any {
 	return v
 }
 
+// handleAdminGetQuota shows how much of its egress quota an org has used.
+func (s *Server) handleAdminGetQuota(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.GetOrg(r.Context(), id); err != nil {
+		s.writeChangeErr(w, r, orgErr(id, err))
+		return
+	}
+	st, err := s.store.OrgEgressState(r.Context(), id, time.Now())
+	if err != nil {
+		s.writeChangeErr(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, egressView(st, true))
+}
+
 // handleAdminSetQuota sets an org's own monthly egress quota.
 func (s *Server) handleAdminSetQuota(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")

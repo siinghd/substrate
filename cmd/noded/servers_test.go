@@ -46,7 +46,7 @@ func loopback(t *testing.T) net.Listener {
 
 // F22: the API server had no limit on clients that say nothing.
 func TestServersBoundIdleClientsButNotLongTransfers(t *testing.T) {
-	for _, name := range []string{apiServer, gatewayServer, metricsServer} {
+	for _, name := range []string{apiServer, gatewayServer, metricsServer, consoleServer} {
 		srv := newHTTPServer(name, testLog())
 		if srv.ReadHeaderTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
 			t.Errorf("%s: unbounded: %+v", name, srv)
@@ -435,5 +435,27 @@ func TestSandboxesWakeAfterARestart(t *testing.T) {
 	}
 	if reasons != 1 {
 		t.Errorf("%d events give the restart as their reason, want 1", reasons)
+	}
+}
+
+// The console and the API it talks to share a listener, which takes no part in
+// what tenants reach, and which sandboxes must not reach either.
+func TestConsoleListener(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.API.Listen, cfg.API.MetricsListen, cfg.API.ConsoleListen = "127.0.0.1:0", "", "127.0.0.1:0"
+	cfg.Gateway.Enabled = false
+	n := &node{cfg: cfg, log: testLog()}
+	if err := n.listen(); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range n.servers {
+		defer s.ln.Close()
+	}
+	if n.server(consoleServer) == nil {
+		t.Fatal("no listener for the console")
+	}
+	cfg.API.ConsoleListen = "127.0.0.1:18082"
+	if _, reserved := nodeReservedPorts(cfg)[18082]; !reserved {
+		t.Error("a preview could be pointed at the console")
 	}
 }

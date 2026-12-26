@@ -61,6 +61,7 @@ All problems are reported together, so one `--check-config` shows the full list.
 | `api.listen` | `:8080` | API listener. Bind loopback and put a TLS proxy in front. |
 | `api.trusted_proxies` | *empty* | CIDRs of proxies whose `X-Forwarded-For` is believed. Empty means the peer address is used. List only your own proxy: anyone else could forge the header. These addresses are also exempt from the [connection limit](#connection-limits) per address. |
 | `api.metrics_listen` | `127.0.0.1:9090` | Separate listener for `/metrics`, which has no authentication. Empty turns it off. |
+| `api.console_listen` | *empty* | Listener of the [operator console](CONSOLE.md). Empty turns it off; the example configs use `127.0.0.1:8082` on a node and `127.0.0.1:8092` on a cell. The admin key crosses it without TLS, so only loopback and private addresses are accepted (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`), not `0.0.0.0`. |
 | `api.shutdown_grace_secs` | `25` | How long in-flight requests may take after SIGTERM. Capped at 60 on a node and 30 on a cell, so that the sandboxes can be stopped before `TimeoutStopSec` (120) of the unit is over. |
 
 ### Connection limits

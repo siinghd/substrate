@@ -193,14 +193,18 @@ func joinPath(segs []string) string {
 	return out
 }
 
-// knownSegments mirrors the Routes() registrations; anything else is a variable.
+// knownSegments are the fixed parts of the routes in docs/openapi.yaml, which a
+// test compares them with; anything else is a variable.
 var knownSegments = map[string]bool{
-	"v1": true, "sandboxes": true, "execs": true, "templates": true,
-	"events": true, "usage": true, "nodes": true, "node": true,
-	"enroll": true, "heartbeat": true,
-	"exec": true, "stdin": true, "stream": true, "pause": true,
-	"resume": true, "snapshots": true, "ports": true, "tokens": true,
-	"healthz": true, "metrics": true,
+	"admin": true, "audit": true, "drain": true, "egress": true, "enroll": true,
+	"enroll-tokens": true, "events": true, "exec": true, "execs": true, "fs": true,
+	"healthz": true, "heartbeat": true, "images": true, "invoice": true,
+	"invoices": true, "keys": true, "livez": true, "metrics": true, "node": true,
+	"nodes": true, "orgs": true, "overview": true, "pause": true, "plan": true,
+	"plans": true, "ports": true, "projects": true, "quota": true, "readyz": true,
+	"renew": true, "report": true, "resume": true, "sandboxes": true,
+	"snapshots": true, "stdin": true, "stream": true, "suspend": true,
+	"templates": true, "tokens": true, "usage": true, "v1": true,
 }
 
 func isKnownSegment(s string) bool { return knownSegments[s] }

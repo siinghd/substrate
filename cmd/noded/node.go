@@ -203,6 +203,7 @@ func (n *node) converge(ctx context.Context) {
 	defer t.Stop()
 	for {
 		metrics.SetLive(n.sup.LiveCount())
+		metrics.SetMemory(n.sup.ReservedMiB(), n.sup.SchedulableMiB())
 		n.sup.Tick(ctx)
 		select {
 		case <-ctx.Done():

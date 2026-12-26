@@ -5,7 +5,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,6 +58,26 @@ func TestNormalizedRouteCollapsesIDs(t *testing.T) {
 		r := httptestRequest("GET", in, nil)
 		if got := normalizedRoute(r); got != want {
 			t.Fatalf("route(%q)=%q want %q", in, got, want)
+		}
+	}
+}
+
+// A part that is missing from knownSegments turns routes into /v1/{var}/{var},
+// which tells the operator nothing.
+func TestRouteLabelsNameEveryDocumentedRoute(t *testing.T) {
+	spec, err := os.ReadFile("../../docs/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := regexp.MustCompile(`(?m)^  (/[^:\s]+):$`).FindAllStringSubmatch(string(spec), -1)
+	if len(paths) < 20 {
+		t.Fatalf("found only %d paths", len(paths))
+	}
+	for _, m := range paths {
+		for _, segment := range splitPath(m[1]) {
+			if !strings.HasPrefix(segment, "{") && !knownSegments[segment] {
+				t.Errorf("%s: %q is not in knownSegments", m[1], segment)
+			}
 		}
 	}
 }

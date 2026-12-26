@@ -238,10 +238,39 @@ func isLoopback(addr string) bool {
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
 
+// sharedRange is where VPNs such as Tailscale take their addresses from.
+var sharedRange = netip.MustParsePrefix("100.64.0.0/10")
+
+// isPrivate reports whether addr listens only where the internet cannot reach
+// it, unless something forwards a public address there, as clouds do. No address and
+// 0.0.0.0 mean every interface, so they are not private.
+func isPrivate(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return true // reported as malformed already
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap().WithZone("")
+	return ip.IsLoopback() || ip.IsPrivate() || sharedRange.Contains(ip)
+}
+
 // validateNetworkFacing covers settings both programs read.
 func validateNetworkFacing(cfg *Config, p *problems) {
 	if cfg.API.MetricsListen != "" {
 		p.listenAddr("api.metrics_listen", cfg.API.MetricsListen)
+	}
+	if addr := cfg.API.ConsoleListen; addr != "" {
+		p.listenAddr("api.console_listen", addr)
+		if !isPrivate(addr) && !insecureDev() {
+			p.addf("api.console_listen: %q can be reached from outside, and the console receives the admin key without TLS: "+
+				"use 127.0.0.1 with an SSH tunnel, or the address of a private network", addr)
+		}
 	}
 	for _, c := range cfg.API.TrustedProxies {
 		prefix, err := netip.ParsePrefix(c)

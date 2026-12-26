@@ -136,8 +136,17 @@ func TestSamplerRecordsEgress(t *testing.T) {
 
 	s := NewSampler(nopStore{}, nil)
 	s.SetNetMeter(m)
-	s.SetCgroupResolver(func(string) *CgroupStats { return &CgroupStats{CPUUS: 1} })
+	s.SetCgroupResolver(func(string) *CgroupStats { return &CgroupStats{CPUUS: 1, MemPeakKB: 7} })
+	sent := testutil.ToFloat64(countSandboxNetwork.WithLabelValues("sent"))
+	cpu := testutil.ToFloat64(countSandboxCPU)
 	got := tickOnce(t, s, []string{"sb_live"})
+	// The totals include the last bytes of a sandbox that is gone.
+	if n := testutil.ToFloat64(countSandboxNetwork.WithLabelValues("sent")) - sent; n != 942 {
+		t.Errorf("counted %v bytes sent, want 942", n)
+	}
+	if testutil.ToFloat64(countSandboxCPU) <= cpu || testutil.ToFloat64(gaugeSandboxMemory) != 7<<10 {
+		t.Errorf("CPU %v, memory %v", testutil.ToFloat64(countSandboxCPU)-cpu, testutil.ToFloat64(gaugeSandboxMemory))
+	}
 	if u := got["sb_live"]; u.TxBytes != 900 || u.RxBytes != 5 || u.CPUUS != 1 {
 		t.Errorf("live sandbox: %+v", u)
 	}

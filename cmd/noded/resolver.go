@@ -47,7 +47,7 @@ func newStoreResolver(st store.Store, cfg *config.Config, log *logging.Logger,
 // target pointing at one of them is an SSRF into our own control surface.
 func nodeReservedPorts(cfg *config.Config) map[int]struct{} {
 	out := map[int]struct{}{}
-	for _, addr := range []string{cfg.API.Listen, cfg.API.MetricsListen, cfg.Gateway.Listen, cfg.Cell.ListenHTTP, cfg.Cell.ListenNodes} {
+	for _, addr := range []string{cfg.API.Listen, cfg.API.MetricsListen, cfg.API.ConsoleListen, cfg.Gateway.Listen, cfg.Cell.ListenHTTP, cfg.Cell.ListenNodes} {
 		if p, ok := portOf(addr); ok {
 			out[p] = struct{}{}
 		}

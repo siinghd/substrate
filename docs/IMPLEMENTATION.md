@@ -24,6 +24,7 @@ sandboxes, and the Firecracker driver of the `hv` tier only against test doubles
 | `internal/netns` | A namespace and a /30 per sandbox, nftables policy with the IMDS drop as rule #1, bandwidth limits, traffic counters. |
 | `internal/reconcile` | Supervisor: brings what runs in line with what the database wants. Restarts, idle pause, TTLs, admission by memory and disk, suspension, shutdown. |
 | `internal/api` | The REST API, for tenants and operators: idempotency, output streams, files, ports, tokens, events, usage, audit log. |
+| `internal/console` | The operator console: static pages built into the binaries, on a listener of their own, with only the operator routes behind them. |
 | `internal/auth`, `internal/pathguard` | Keys and tokens; keeping image paths inside the allowed directories. |
 | `internal/gateway` | Preview URLs `{port}-{sandbox}.domain`, private by default; WebSockets, browser sessions, waking of paused sandboxes. Routes are cached for at most 30 s and dropped at once when a port or sandbox changes. |
 | `internal/cell` | Registry of nodes, enrolment, mutual TLS, placement, proxy to the nodes, handling of lost nodes. `inttest` runs real nodes against it. |
@@ -34,7 +35,7 @@ sandboxes, and the Firecracker driver of the `hv` tier only against test doubles
 | `internal/snapstore` | Content-addressed chunks of 512 KiB with an index. **No driver uses it**; only `templates-build --out` writes it. |
 | `sdk/python`, `sdk/typescript`, `sdk/go` | Client SDKs. |
 | `mcp/` | MCP server without state of its own: 12 tools, on standard input or over HTTP. |
-| `deploy/` | Installer, systemd units, container files, Prometheus rules, and tests of all of them and of these documents. |
+| `deploy/` | Installer, systemd units, container files, Prometheus rules, Grafana dashboard, and tests of all of them and of these documents. |
 | `tools/` | Development node, conformance run, images, kernel, `runsc`, release archives, CI helpers. |
 | `bench/phase0` | Density and restore measurements. Needs KVM and refuses to produce numbers without it. |
 

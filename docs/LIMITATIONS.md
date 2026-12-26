@@ -144,8 +144,9 @@ a stub, not of `noded`.
 
 ## Administration
 
-- One admin key with every right. There are no named operators, roles or a web
-  console. The audit log tells keys apart, not people.
+- One admin key with every right, also in the [console](CONSOLE.md). There are no
+  named operators or roles, and the audit log tells keys apart, not people.
+- Customers have no web page of their own. They use the API, the SDKs or `subctl`.
 - The audit log is never pruned, and there is no command to erase one customer's
   data.
 - `readyz` does not check free disk space, the firewall rules, or whether the

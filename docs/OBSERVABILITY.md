@@ -57,6 +57,18 @@ otherwise:
 | `substrate_restore_latency_ms` | histogram | — | End-to-end create/resume latency to a usable guest. The plan's target is **p50 ≤ 300 ms / p99 ≤ 1 s**. The `kernel` tier met it in a [development measurement](IMPLEMENTATION.md) of 15 starts of the driver alone; `hv` was never measured. |
 | `substrate_stage_duration_seconds` | histogram | `operation`, `stage` | *Where* that time goes. For `operation="sandbox_create"` and `"sandbox_restore"` the stages are `stage_rootfs`, `attach_disk`, `vmm_spawn`, `agent_connect`, `guest_handshake`. `"sandbox_adopt"`, a take-over after a crash of `noded`, has the last two. `kernel` tier only. |
 
+## What sandboxes use
+
+Of all sandboxes of a node together, read every 15 seconds for billing.
+
+| metric | type | labels | answers |
+|---|---|---|---|
+| `substrate_memory_promised_bytes` | gauge | — | Memory promised to sandboxes that run or start. At `substrate_memory_schedulable_bytes` the node refuses more with `node_full`. |
+| `substrate_memory_schedulable_bytes` | gauge | — | Memory that may be promised, with overcommit. |
+| `substrate_sandbox_memory_bytes` | gauge | — | Memory that running sandboxes really use. |
+| `substrate_sandbox_cpu_seconds_total` | counter | — | CPU time of sandboxes. Its rate is the number of busy cores. |
+| `substrate_sandbox_network_bytes_total` | counter | `direction` | Traffic of sandboxes, `received` or `sent`. Stays at zero on the `process` tier. |
+
 ## API surface
 
 | metric | type | labels | answers |
@@ -146,6 +158,16 @@ Cumulative percentiles are not differenceable — you cannot subtract two rows t
 get "p95 during this window" — so the ledger shows the lifetime shape and will
 be slow to reflect a regression. Prometheus is the accurate source for windowed
 percentiles.
+
+## Dashboard
+
+[`deploy/grafana/substrate.json`](../deploy/grafana/substrate.json) is a Grafana
+dashboard: sandboxes and start times, CPU, memory and network, errors, billing and
+abuse, and the fleet. In Grafana choose *Dashboards*, *New*, *Import*, upload the file,
+and pick your Prometheus at the top of the dashboard. It works with the scrape jobs
+[below](#alerts). A test checks that every metric in it exists.
+
+For what is running now, and to change something, use the [console](CONSOLE.md).
 
 ## Alerts
 

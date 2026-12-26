@@ -117,6 +117,16 @@ break compatibility.
 
 ### Added
 
+- **An operator console**, a web page that `noded` and the cell serve on
+  `api.console_listen`: machines, sandboxes, organisations, keys, quotas, plans,
+  invoices, images and the audit log. It is off until the config names an address; the
+  example configs do. See [`docs/CONSOLE.md`](docs/CONSOLE.md).
+- **A Grafana dashboard**, `deploy/grafana/substrate.json`, and metrics of what
+  sandboxes use together: CPU, memory, network, and memory promised.
+- `GET /v1/admin/overview`, `GET /v1/admin/sandboxes` across all organisations, and
+  `GET /v1/admin/orgs/{id}/quota`.
+- The `route` label of the HTTP metrics names the admin and account routes, which all
+  used to be `/v1/{var}/{var}`.
 - **Files in sandboxes of the `kernel` tier persist** until the sandbox is destroyed:
   over restarts and crashes of the sandbox, of `noded` and of the host, and over a
   suspension. Running programs survive a restart or crash of `noded` and a suspension.

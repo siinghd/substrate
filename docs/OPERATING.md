@@ -54,7 +54,7 @@ generates them. `SUBSTRATE_API_KEY` only matters on the first start, see
 
 The admin API is off unless `SUBSTRATE_ADMIN_KEY` is set. Generate one with
 `printf 'ak_%s\n' "$(openssl rand -hex 24)"`. `subctl admin` reads the same
-variable:
+variable. The [console](CONSOLE.md) does the same in a browser:
 
 ```sh
 subctl admin orgs create --name "Acme Inc"

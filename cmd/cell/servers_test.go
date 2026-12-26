@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,4 +103,42 @@ func TestPublicListenersLimitOneAddress(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConsoleOnTheCell(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "cell.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	log, cfg := logging.New("error"), config.Defaults()
+	cfg.API.AdminKey = adminKey
+	cfg.Cell.NodeSecret, cfg.Cell.AllowPlaintextDev = strings.Repeat("n", 32), true
+	cfg.Cell.ListenHTTP, cfg.API.MetricsListen, cfg.API.ConsoleListen, cfg.Gateway.Enabled = "127.0.0.1:0", "", "127.0.0.1:0", false
+	records := api.NewServer(cfg, log, st, nil)
+	srv, err := cell.NewServer(cfg, log, st, nil, nil, records.Routes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, err := listen(cfg, log, srv, records, records.Routes(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range servers {
+		defer s.ln.Close()
+		if s.name != "console" {
+			continue
+		}
+		for path, want := range map[string]int{"/": 200, "/v1/admin/overview": 200, "/v1/sandboxes": 404} {
+			req := httptest.NewRequest("GET", path, nil)
+			req.Header.Set("Authorization", "Bearer "+adminKey)
+			rec := httptest.NewRecorder()
+			s.http.Handler.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Errorf("%s: %d, want %d: %.100s", path, rec.Code, want, rec.Body)
+			}
+		}
+		return
+	}
+	t.Fatal("no listener for the console")
 }

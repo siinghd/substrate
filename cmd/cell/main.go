@@ -29,6 +29,7 @@ import (
 	"github.com/substrate-sh/substrate/internal/cell/link"
 	"github.com/substrate-sh/substrate/internal/config"
 	"github.com/substrate-sh/substrate/internal/connlimit"
+	"github.com/substrate-sh/substrate/internal/console"
 	"github.com/substrate-sh/substrate/internal/gateway"
 	"github.com/substrate-sh/substrate/internal/logging"
 	"github.com/substrate-sh/substrate/internal/metrics"
@@ -273,6 +274,11 @@ func listen(cfg *config.Config, log *logging.Logger, srv *cell.Server, records *
 		mux := http.NewServeMux()
 		mux.Handle("/metrics", records.MetricsHandler())
 		if _, err := add("metrics", cfg.API.MetricsListen, "", "", 0, mux); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.API.ConsoleListen != "" {
+		if _, err := add("console", cfg.API.ConsoleListen, "", "", 0, console.Handler(handler)); err != nil {
 			return nil, err
 		}
 	}

@@ -31,6 +31,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	adminWrite("POST /v1/admin/orgs/{id}/suspend", s.handleAdminSuspendOrg)
 	adminWrite("PUT /v1/admin/orgs/{id}/quota", s.handleAdminSetQuota)
 	adminWrite("PUT /v1/admin/orgs/{id}/plan", s.handleAdminAssignPlan)
+	adminRead("GET /v1/admin/orgs/{id}/quota", s.handleAdminGetQuota)
 	adminRead("GET /v1/admin/orgs/{id}/plan", s.handleAdminGetOrgPlan)
 	adminRead("GET /v1/admin/orgs/{id}/invoice", s.handleAdminInvoice)
 	adminRead("GET /v1/admin/orgs/{id}/invoices", s.handleAdminListInvoices)
@@ -46,6 +47,8 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 	adminRead("GET /v1/admin/images", s.handleAdminListImages)
 	adminWrite("DELETE /v1/admin/images/{id}", s.handleAdminDeleteImage)
 	adminRead("GET /v1/admin/audit", s.handleAdminListAudit)
+	adminRead("GET /v1/admin/overview", s.handleAdminOverview)
+	adminRead("GET /v1/admin/sandboxes", s.handleAdminListSandboxes)
 
 	tenant := func(pattern string, h http.HandlerFunc) {
 		mux.Handle(pattern, withRequestID(s.authMiddleware(h)))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -351,4 +352,52 @@ func idsOf[T any](vs []T, id func(T) string) []string {
 		out[i] = id(v)
 	}
 	return out
+}
+
+func TestSandboxTotals(t *testing.T) { eachDialect(t, testSandboxTotals) }
+
+func testSandboxTotals(t *testing.T, s Store) {
+	ctx := context.Background()
+	if counts, err := s.CountSandboxesByState(ctx); err != nil || len(counts) != 0 {
+		t.Fatalf("empty: %v, %v", counts, err)
+	}
+	if orgs, err := s.LargestOrgs(ctx, 5); err != nil || len(orgs) != 0 {
+		t.Fatalf("empty: %v, %v", orgs, err)
+	}
+	must(t, s.CreateOrg(ctx, &Org{ID: "org_b", Name: "Big", CreatedAt: time.Now()}))
+	for i, r := range []struct {
+		org   string
+		mem   int
+		state SandboxState
+	}{
+		{"org_a", 100, StateRunning}, {"org_a", 100, StateCreating}, {"org_a", 9000, StatePaused},
+		{"org_b", 300, StateRunning}, {"org_c", 50, StateRunning}, {"org_c", 50, StateDestroyed},
+	} {
+		sb := newSandbox(r.org, "p", fmt.Sprintf("sb_total%d", i))
+		sb.MemMiB, sb.State = r.mem, r.state
+		must(t, s.CreateSandbox(ctx, sb))
+	}
+	counts, err := s.CountSandboxesByState(ctx)
+	must(t, err)
+	if fmt.Sprint(counts) != "map[creating:1 destroyed:1 paused:1 running:3]" {
+		t.Errorf("counts %v", counts)
+	}
+	orgs, err := s.LargestOrgs(ctx, 2)
+	must(t, err)
+	if fmt.Sprint(orgs) != "[{org_b Big 1 300} {org_a  2 200}]" {
+		t.Errorf("largest %v", orgs)
+	}
+}
+
+// Destroyed sandboxes stay for weeks, so they soon outnumber the rest. Without an
+// index of its own the operator's list would read all of them.
+func TestListOfAllOrgsSkipsDestroyed(t *testing.T) {
+	s := openTestSQLite(t).(*sqlStore)
+	var id, parent, unused int
+	var plan string
+	must(t, s.queryRow(context.Background(), `EXPLAIN QUERY PLAN SELECT id FROM sandboxes
+		WHERE state <> 'destroyed' ORDER BY created_at DESC, id DESC LIMIT 101`).Scan(&id, &parent, &unused, &plan))
+	if !strings.Contains(plan, "idx_sb_page_exists") {
+		t.Errorf("the list uses %q", plan)
+	}
 }

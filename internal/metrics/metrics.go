@@ -286,7 +286,13 @@ func (s *Sampler) Run(ctx context.Context, resolve LiveResolver, attr func(id st
 					IntervalS: intervalSeconds(s.interval),
 				})
 			}
+			var memKB int64
+			for _, u := range batch {
+				memKB += u.MemPeakKB
+			}
+			gaugeSandboxMemory.Set(float64(memKB) * 1024)
 			batch = append(batch, finalSamples(moved, owed, now, attr)...)
+			countUsage(batch)
 			s.mu.Lock()
 			s.pending = append(s.pending, batch...)
 			s.mu.Unlock()
@@ -338,6 +344,7 @@ func (s *Sampler) collectFinal(attr func(id string) (string, string)) {
 
 func (s *Sampler) addFinal(moved map[string]NetBytes, cpu map[string]int64, attr func(id string) (string, string)) {
 	extra := finalSamples(moved, cpu, s.stamp(), attr)
+	countUsage(extra)
 	s.mu.Lock()
 	s.pending = append(s.pending, extra...)
 	s.mu.Unlock()

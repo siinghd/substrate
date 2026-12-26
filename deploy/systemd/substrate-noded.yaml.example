@@ -11,6 +11,9 @@ api:
   listen: 127.0.0.1:8080   # put a TLS terminator in front; do not expose directly
   # /metrics has no authentication. Keep it off the public address.
   metrics_listen: 127.0.0.1:9090
+  # The operator console, see docs/CONSOLE.md. It asks for SUBSTRATE_ADMIN_KEY and
+  # has no TLS: reach it through an SSH tunnel or a private network.
+  console_listen: 127.0.0.1:8082
   # The proxy in front, so that rate limits apply to the real client.
   trusted_proxies: [127.0.0.1/32]
 
