@@ -6,9 +6,10 @@ break compatibility.
 
 ## [Unreleased]
 
-## [0.1.0] - 2027-01-01
+## [0.1.1] - 2027-01-01
 
-The first release. "Upgrade" below means from a checkout of the initial commit.
+The first release. 0.1.0 was tagged but never published: its release checks found the
+first entry under "Fixed". "Upgrade" below means from a checkout of the initial commit.
 
 ### Changed: action needed on upgrade
 
@@ -176,6 +177,11 @@ The first release. "Upgrade" below means from a checkout of the initial commit.
 
 ### Fixed
 
+- **A request cancelled at the wrong moment could damage a node until its restart.** The
+  SQLite driver left the connection inside its transaction. From then on some reads
+  showed old data, so a destroyed sandbox could be started again and again and
+  heartbeats failed, or every write waited for a lock that nobody released. The driver
+  is now `modernc.org/sqlite` 1.64.0.
 - **On newer kernels (seen with Linux 7.0) a sandbox of the `kernel` tier was killed when
   it wrote files faster than the disk.** Its disk now bypasses the host's cache, which
   also leaves it more memory, and writers wait for the disk. Large writes are faster, and
