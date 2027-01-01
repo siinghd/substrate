@@ -294,8 +294,9 @@ func TestLiveGvisorCrashDuringPause(t *testing.T) {
 	d.cfg.TemplateRoots = []string{filepath.Dir(rootfs)}
 	for i, delay := range []time.Duration{0, 30 * time.Millisecond, 60 * time.Millisecond, 100 * time.Millisecond, 2 * time.Second} {
 		id := fmt.Sprintf("sb_gvfrozen0000%d", i)
+		pauseDir := filepath.Join(t.TempDir(), "pause")
 		out, kill := doomedNoded(t, d, true, crashJob{Rootfs: rootfs, IDs: []string{id}, Do: "pause",
-			PauseDir: filepath.Join(t.TempDir(), "pause"),
+			PauseDir: pauseDir,
 			Script:   "dd if=/dev/urandom of=/dev/shm/blob bs=1M count=50 2>/dev/null; echo kept > /root/file;" + counting})
 		pid, _ := counter(t, out[id])
 		time.Sleep(delay)
@@ -311,7 +312,10 @@ func TestLiveGvisorCrashDuringPause(t *testing.T) {
 			if exists(d.cg.leaf(id)) {
 				t.Error("neither taken over nor stopped")
 			}
-			if st.Status == "running" || st.Status == "paused" {
+			// Once the image is complete the sandbox is being deleted, and runsc goes on
+			// with that without noded. docs/LIMITATIONS.md names this loss.
+			saved := exists(filepath.Join(pauseDir, savingName, agentState)) || exists(filepath.Join(pauseDir, imageName))
+			if !saved && (st.Status == "running" || st.Status == "paused") {
 				t.Error("its memory was lost although it could be saved")
 			}
 			m = liveCreate(t, d, liveSpec(id, rootfs))

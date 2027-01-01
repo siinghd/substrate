@@ -12,7 +12,7 @@ service; the hosted part does not exist yet.
 >
 > | tier | status |
 > |---|---|
-> | `kernel` (gVisor) | The one to use. Its driver and network rules pass their tests with real sandboxes on one arm64 Linux machine. A complete node, installed as documented, ran **once**, by hand on that machine and without systemd. It has not been tested under its systemd unit, nor on amd64. |
+> | `kernel` (gVisor) | The one to use. Its driver and network rules pass their tests with real sandboxes on arm64 (one machine, Linux 6.8) and amd64 (CI, Linux 7.0). CI also installs a complete node, starts it with systemd and runs one sandbox. It has never run for long or under real load. |
 > | `hv` (Firecracker) | **Experimental. Has never started a real microVM**, only test doubles. `noded` refuses it unless you acknowledge that in the config. |
 > | `process` | Development only. **No isolation at all.** The whole stack is tested end to end on it. |
 >

@@ -6,6 +6,10 @@ break compatibility.
 
 ## [Unreleased]
 
+## [0.1.0] - 2027-01-01
+
+The first release. "Upgrade" below means from a checkout of the initial commit.
+
 ### Changed: action needed on upgrade
 
 - **The config is strict.** Unknown keys, extra YAML documents, bad values,
@@ -172,6 +176,12 @@ break compatibility.
 
 ### Fixed
 
+- **On newer kernels (seen with Linux 7.0) a sandbox of the `kernel` tier was killed when
+  it wrote files faster than the disk.** Its disk now bypasses the host's cache, which
+  also leaves it more memory, and writers wait for the disk. Large writes are faster, and
+  many small synced ones up to a fifth slower. Sandboxes get this at their next start.
+- The guest agent of the `hv` tier uses `serde_json` 1.0.158, which fixes
+  RUSTSEC-2026-0649, -0650 and -0659.
 - The cell limits connections per address, and open preview requests per visitor and
   sandbox, as nodes do. A few clients could use up those of the whole fleet.
 - On a cell, a sandbox token no longer gets the stored answer to a request that a token

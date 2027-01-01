@@ -17,14 +17,13 @@ who may be hostile.
 
 | tier | `driver.name` | tested | never tested |
 |---|---|---|---|
-| `kernel` | `gvisor` | The driver and its networking, with real `runsc` sandboxes and real nftables: 51 and 14 tests, including escape attempts, write and process limits, egress rules, crashes, the persistent disks (8 tests: restarts, a host crash, full disks), pausing (6), a killed `noded` (3) and an upgrade of `runsc` from 20260525 to 20261214 and back (2). They passed in December 2026 on one arm64 machine with Linux 6.8 and `runsc` 20261214. On the same machine, by hand: a complete node, with the installer, `tools/ci/node-smoke.sh`, and [`GETTING-STARTED.md`](GETTING-STARTED.md) up to its backup check, then restarts and `kill -9` of `noded` in turn, with three sandboxes that kept their processes, memory and network, and uninstalling. | `noded` under its systemd unit: the complete node ran in namespaces of its own, without systemd. A real reboot or power cut. Any amd64 machine. More than a few sandboxes at once. |
+| `kernel` | `gvisor` | The driver and its networking, with real `runsc` sandboxes and real nftables: 52 and 14 tests, including escape attempts, write, memory and process limits, egress rules, crashes, the persistent disks (8 tests: restarts, a host crash, full disks), pausing (6), a killed `noded` (3) and an upgrade of `runsc` from 20260525 to 20261214 and back (2). They passed on one arm64 machine with Linux 6.8 and `runsc` 20261214 and, all but the two upgrades, in CI on amd64 with Ubuntu 24.04 and Linux 7.0. CI also installs a node there with the installer, starts it with systemd and runs `tools/ci/node-smoke.sh`. On the arm64 machine, by hand: a complete node, with the installer, `tools/ci/node-smoke.sh`, and [`GETTING-STARTED.md`](GETTING-STARTED.md) up to its backup check, then restarts and `kill -9` of `noded` in turn, with three sandboxes that kept their processes, memory and network, and uninstalling. | More under systemd than one start and one sandbox: no stop, restart or crash with sandboxes running. Other kernels than these two; 6.2 is the first with a setting that one of the fixes for 7.0 needs. A real reboot or power cut. More than a few sandboxes at once. |
 | `hv` | `firecracker` | The driver, against test doubles of Firecracker and the jailer that follow the documented API of v1.18. | **Everything real.** No microVM has ever been started by this code: not booted, connected, networked, paused, restored or snapshotted. |
 | `process` | `process` | The complete `noded`, all SDKs, the CLI, the MCP server, and a cell with nodes on Postgres 17, end to end. | It isolates nothing, so there is nothing more to test. Not for other people's code. |
 
-The CI workflows in `.github/` would run the live tests on every change, and the
-installer on a clean machine. In their present form they have not run yet. Neither have the
-release archives, the container images or the compose stack been built from this
-version. The nginx example in `INSTALL.md` is tested with a real nginx, but in front of
+CI runs the live tests and the installer on a clean machine, and builds the container
+images and the release archives. The compose stack was only checked for valid syntax,
+and the workflow for real Firecracker has never run. The nginx example in `INSTALL.md` is tested with a real nginx, but in front of
 a stub, not of `noded`.
 
 ## Isolation

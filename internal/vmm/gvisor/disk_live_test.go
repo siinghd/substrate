@@ -309,6 +309,16 @@ func TestLiveGvisorDiskIsHeldByTheSandboxAlone(t *testing.T) {
 	m := liveCreate(t, d, liveSpec(id, testRootfs(t)))
 	wantNoMounts(t, d)
 	wantLoops(t, d, 1)
+	for _, loop := range loopsBelow(t, d.cfg.DiskDir) {
+		dio := filepath.Join(filepath.Dir(strings.Fields(loop)[0]), "dio")
+		if got := strings.TrimSpace(read(t, dio)); got != "1" {
+			t.Errorf("%s = %q: the cache of the image counts against the sandbox's memory", dio, got)
+		}
+		strict := filepath.Join(filepath.Dir(filepath.Dir(dio)), "bdi", "strict_limit")
+		if exists(strict) && strings.TrimSpace(read(t, strict)) != "1" {
+			t.Errorf("%s is off: writing fast can get the sandbox killed", strict)
+		}
+	}
 	if f, err := d.disks.lock(id); err == nil {
 		f.Close()
 		t.Error("the image of a running sandbox could be mounted again, which would destroy it")

@@ -162,14 +162,32 @@ func TestLiveGvisorTmpIsOnTheDisk(t *testing.T) {
 	if got := sh("stat -c %a /tmp"); got != "1777" {
 		t.Errorf("/tmp mode = %q", got)
 	}
-	// More than the sandbox's 256 MiB of memory.
+	// More than the sandbox's 256 MiB of memory, and faster than most disks: what waits
+	// to be written must not get the sandbox killed.
 	if got := sh("dd if=/dev/zero of=/tmp/big bs=1M count=400 2>/dev/null; wc -c < /tmp/big"); got != strconv.Itoa(400<<20) {
-		t.Errorf("could not write 400 MiB to /tmp: %q", got)
+		events, _ := readTrim(filepath.Join(d.cg.leaf("sb_gvtmp00000001"), "memory.events"))
+		t.Errorf("could not write 400 MiB to /tmp: %q\nmemory.events:\n%s", got, events)
 	}
 	select {
 	case <-m.Done():
 		t.Error("temp files killed the sandbox")
 	default:
+	}
+}
+
+// Making writers wait for the disk must not keep a sandbox that really runs out of
+// memory alive and crawling, as a memory.high below memory.max does for a minute.
+func TestLiveGvisorOutOfMemoryEndsTheSandbox(t *testing.T) {
+	requireGvisor(t)
+	d := gvDriver(t)
+	m := liveCreate(t, d, liveSpec("sb_gvoom00000001", testRootfs(t)))
+	start := time.Now()
+	guestShell(t, context.Background(), m)("dd if=/dev/zero of=/dev/null bs=400M count=1 2>/dev/null")
+	select {
+	case <-m.Done():
+		t.Logf("ended after %v", time.Since(start).Round(time.Millisecond))
+	case <-time.After(time.Until(start.Add(15 * time.Second))):
+		t.Error("400 MiB in a sandbox with 256 MiB, and it still runs")
 	}
 }
 

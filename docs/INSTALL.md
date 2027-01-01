@@ -5,8 +5,8 @@ One machine running `noded` with the `kernel` (gVisor) tier, in detail.
 sandbox. For several nodes behind one API add a control plane:
 [`CELL.md`](CELL.md).
 
-> This procedure has been tested as a whole once, by hand on one arm64 machine with
-> gVisor, and without systemd. [`LIMITATIONS.md`](LIMITATIONS.md) says what is known to work.
+> CI follows this procedure on amd64 with gVisor and systemd, up to one command in a
+> sandbox. On arm64 it was done once by hand, without systemd. [`LIMITATIONS.md`](LIMITATIONS.md) says what is known to work.
 
 ## 1. Prerequisites
 
@@ -41,7 +41,7 @@ gh attestation verify substrate_VERSION_amd64.tar.gz --repo OWNER/REPOSITORY
 tar -xzf substrate_VERSION_amd64.tar.gz && cd substrate_VERSION_amd64
 ```
 
-No release has been published yet, so for now it is the second way.
+Archives are on the repository's releases page. If there is none, build from a checkout.
 
 **Or a checkout.** Build as an ordinary user with Go 1.26.12, not as root:
 

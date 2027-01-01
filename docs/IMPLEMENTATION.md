@@ -77,6 +77,13 @@ Design points worth knowing before operating it:
 - **An image is never mounted twice**, which would destroy it. `noded` locks the file
   (`flock`) and gives the locked descriptor to the loop device, so the lock lasts as
   long as the device does, whoever still uses it.
+- **Writing fast must not get a sandbox killed.** What waits to be written counts as its
+  memory. So the loop device uses direct I/O, without a second copy of each page in the
+  cache of the image, and `strict_limit`, which makes writers wait for this one disk and
+  not only once the whole machine has too much unwritten data. Without them one `dd` of
+  400 MiB killed a sandbox of 256 MiB every time on Linux 7.0, and never on 6.8. A
+  `memory.high` below the limit helps as well, but a sandbox that really runs out of
+  memory then crawls for a minute before it ends.
 - **`e2fsck -p` runs before every start but the first.** After a crash of the host it
   replays the journal. A few files outside the guest's reach are deleted before the
   mount and made again after it, so that a sandbox with a full disk can still start.
@@ -178,7 +185,7 @@ no isolation at all. State is in `.substrate/`. `SUBSTRATE_DEV_API` and
 | `make guest-conformance` | one suite against both guest agents | Rust |
 | `make sdk-test`, `make mcp-test` | the clients, against fakes, and their packages | Node, Python |
 | `make conformance` | every client against a real node | `npm ci` in `mcp/` |
-| `make gvisor-test` | 49 tests with real gVisor sandboxes, among them attacks: overwriting the agent, exceeding limits, reading another tenant's files, posing as the agent. 8 are about disks: restarts, crashes, full disks, leftover mounts. 6 are about pausing and 3 about crashes of `noded`. Two more need a second release of `runsc`, named by `SUBSTRATE_TEST_OTHER_RUNSC`, and are left out without it | root, `runsc`, Docker, loop devices |
+| `make gvisor-test` | 50 tests with real gVisor sandboxes, among them attacks: overwriting the agent, exceeding limits, reading another tenant's files, posing as the agent. 8 are about disks: restarts, crashes, full disks, leftover mounts. 6 are about pausing and 3 about crashes of `noded`. Two more need a second release of `runsc`, named by `SUBSTRATE_TEST_OTHER_RUNSC`, and are left out without it | root, `runsc`, Docker, loop devices |
 | `make live-netns` | 14 tests of namespaces, nftables and traffic control in the kernel | root |
 | `make kvm-test` | the `hv` tier with real Firecracker. **Never run yet** | root, `/dev/kvm` |
 | `make lint`, `make vuln` | vet, staticcheck, formatting; known vulnerabilities | |

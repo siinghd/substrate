@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -131,14 +132,45 @@ func (hostDisks) mountImage(image *os.File, dir string) error {
 	}
 	// From here on only the mount keeps the device; without one it goes at once.
 	defer dev.Close()
+	if err := limitUnwritten(dev.Name()); err != nil {
+		return err
+	}
 	if err := unix.Mount(dev.Name(), dir, "ext4", diskMountFlags, ext4Options); err != nil {
 		return fmt.Errorf("mount %s: %w", dev.Name(), err)
 	}
 	return nil
 }
 
+// limitUnwritten makes whoever writes to a loop device wait for it earlier. Files
+// that wait to be written count as memory of the sandbox. Usually the kernel lets a
+// writer go on while the whole machine has room for more, and newer ones (seen with
+// 7.0) then kill a sandbox that writes faster than the disk. With strict_limit the
+// share of this one device counts.
+//
+// A memory.high below memory.max helps too, but makes a sandbox that really runs out
+// of memory crawl for a minute before it ends.
+//
+// The setting stays with the device when something else uses it next. That costs the
+// next user some caching at most.
+func limitUnwritten(dev string) error {
+	err := writeExisting(filepath.Join("/sys/block", filepath.Base(dev), "bdi", "strict_limit"), "1")
+	if errors.Is(err, os.ErrNotExist) { // before Linux 6.2
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("limit unwritten data of %s: %w", dev, err)
+	}
+	return nil
+}
+
 // attachLoop connects an image to a free loop device, which disconnects itself
 // after its last user.
+//
+// The device bypasses the page cache of the image. That cache would hold everything
+// the sandbox's own file cache holds a second time, and count against the sandbox's
+// memory: newer kernels (seen with 7.0) then kill a sandbox that writes faster than
+// the disk, because the loop driver may not wait for the disk to free that memory.
+// Where the host's filesystem has no direct I/O the kernel silently uses the cache.
 func attachLoop(image *os.File) (*os.File, error) {
 	ctl, err := os.OpenFile("/dev/loop-control", os.O_RDWR, 0)
 	if err != nil {
@@ -155,7 +187,11 @@ func attachLoop(image *os.File) (*os.File, error) {
 			return nil, err
 		}
 		err = unix.IoctlLoopConfigure(int(dev.Fd()), &unix.LoopConfig{
-			Fd: uint32(image.Fd()), Info: unix.LoopInfo64{Flags: unix.LO_FLAGS_AUTOCLEAR},
+			Fd: uint32(image.Fd()),
+			// Direct I/O must be aligned to the sectors of the disk below, which are
+			// 512 or 4096 bytes. The filesystem in the image has blocks of 4096.
+			Size: 4096,
+			Info: unix.LoopInfo64{Flags: unix.LO_FLAGS_AUTOCLEAR | unix.LO_FLAGS_DIRECT_IO},
 		})
 		if err == nil {
 			return dev, nil

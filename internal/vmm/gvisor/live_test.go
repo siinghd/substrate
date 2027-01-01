@@ -455,10 +455,15 @@ func TestLiveGvisorCreateLatencyMeetsTarget(t *testing.T) {
 	ctx := context.Background()
 
 	const n = 15
-	stagesBefore := stageBreakdown(t)
+	var stagesBefore map[string][2]float64
 	ds := make([]time.Duration, 0, n)
-	for i := 0; i < n; i++ {
-		id := fmt.Sprintf("sb_lat%010d", i)
+	// The first create prepares the template and copies runsc, once per node. It is
+	// reported, and not part of the target for a create.
+	for i := -1; i < n; i++ {
+		if i == 0 {
+			stagesBefore = stageBreakdown(t)
+		}
+		id := fmt.Sprintf("sb_lat%010d", i+1)
 		start := time.Now()
 		m, err := d.Create(ctx, vmm.Spec{ID: id, Template: vmm.TemplateSpec{
 			Name: "l", RootfsPath: rootfs, MemMiB: 256, VCPUs: 1,
@@ -466,9 +471,14 @@ func TestLiveGvisorCreateLatencyMeetsTarget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create %d: %v", i, err)
 		}
-		ds = append(ds, time.Since(start))
+		took := time.Since(start)
 		m.Kill()
 		d.Cleanup(ctx, id)
+		if i < 0 {
+			t.Logf("first create, which prepares the node: %v", took)
+			continue
+		}
+		ds = append(ds, took)
 	}
 	sort.Slice(ds, func(a, b int) bool { return ds[a] < ds[b] })
 	q := func(p float64) time.Duration { return ds[int(float64(len(ds)-1)*p)] }
